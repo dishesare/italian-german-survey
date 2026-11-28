@@ -1,0 +1,124 @@
+---
+title: "FSS notebook launcher"
+format:
+  html:
+    toc: true
+params:
+  notebook: 01_import_clean
+  dataset: human
+  datasets: [human, digital_twins, synthetic_population]
+  human_path: data/clean/clean_long.csv
+  digital_twins_path: data/derived/digita_long_11_27-NOTFINSHED.csv
+  synthetic_population_path: data/derived/syntethic_long_11_27.csv
+  output_path: output/fss_analysis
+  launch_output: output/notebook_launcher
+  run_sensitivity: true
+  codebook_path: data/clean/codebook.csv
+  proposal_registry_path: synthetic_packages/FSS_extended_randomized_package_proposals.csv
+---
+
+Choose a notebook by setting `notebook`, then render this file from the repository root. Choices are `01_import_clean`, `02_analysis_clean`, `main_analysis`, and `sensitivity_analysis`. Example: `quarto render 0_running.qmd -P notebook:main_analysis -P dataset:digital_twins`.
+
+Available notebooks:
+
+- `01_import_clean` and `02_analysis_clean`: the original Qualtrics cleaning and human-only analysis notebooks.
+- `main_analysis`: the shared analysis for one selected dataset.
+- `sensitivity_analysis`: shared models and sensitivities for selected datasets.
+
+```{r}
+#| label: launch-selected-notebook
+#| echo: false
+
+project_root <- normalizePath(".", mustWork = TRUE)
+allowed_notebooks <- c("01_import_clean", "02_analysis_clean", "main_analysis", "sensitivity_analysis")
+if (length(params$notebook) != 1L || !params$notebook %in% allowed_notebooks) {
+  stop("Choose notebook from: ", paste(allowed_notebooks, collapse = ", "))
+}
+
+dataset_paths <- list(
+  human = params$human_path,
+  digital_twins = params$digital_twins_path,
+  synthetic_population = params$synthetic_population_path
+)
+selected_datasets <- trimws(unlist(params$datasets, use.names = FALSE))
+if (length(selected_datasets) == 1L && grepl(",", selected_datasets, fixed = TRUE)) {
+  selected_datasets <- trimws(strsplit(selected_datasets, ",", fixed = TRUE)[[1]])
+}
+if (!length(selected_datasets) || anyDuplicated(selected_datasets) ||
+    any(!selected_datasets %in% names(dataset_paths))) {
+  stop("`datasets` must contain unique values from: ", paste(names(dataset_paths), collapse = ", "))
+}
+if (length(params$dataset) != 1L || !params$dataset %in% names(dataset_paths)) {
+  stop("`dataset` must be one of: ", paste(names(dataset_paths), collapse = ", "))
+}
+if (!nzchar(Sys.which("quarto"))) stop("Quarto executable not found; install Quarto to launch a notebook.")
+
+launch_dir <- params$launch_output
+if (!grepl("^(/|[A-Za-z]:[/\\\\])", launch_dir)) launch_dir <- file.path(project_root, launch_dir)
+dir.create(launch_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Quote parameter values as YAML scalars so paths with spaces remain valid.
+yaml_scalar <- function(x) {
+  if (is.logical(x)) return(tolower(as.character(x)))
+  if (is.numeric(x)) return(as.character(x))
+  encodeString(as.character(x), quote = "\"")
+}
+
+if (params$notebook %in% c("01_import_clean", "02_analysis_clean")) {
+  child_params <- character()
+} else if (params$notebook == "main_analysis") {
+  child_params <- c(
+    paste0("dataset: ", yaml_scalar(params$dataset)),
+    paste0("data_path: ", yaml_scalar(dataset_paths[[params$dataset]])),
+    paste0("codebook_path: ", yaml_scalar(params$codebook_path)),
+    paste0("output_path: ", yaml_scalar(params$output_path))
+  )
+} else {
+  child_params <- c(
+    paste0("datasets: ", yaml_scalar(paste(selected_datasets, collapse = ","))),
+    paste0("human_path: ", yaml_scalar(params$human_path)),
+    paste0("digital_twins_path: ", yaml_scalar(params$digital_twins_path)),
+    paste0("synthetic_population_path: ", yaml_scalar(params$synthetic_population_path)),
+    paste0("output_path: ", yaml_scalar(params$output_path)),
+    paste0("run_sensitivity: ", yaml_scalar(params$run_sensitivity)),
+    paste0("proposal_registry_path: ", yaml_scalar(params$proposal_registry_path))
+  )
+}
+
+notebook_files <- c(
+  "01_import_clean" = "01_import_clean.qmd",
+  "02_analysis_clean" = "02_analysis_clean.qmd",
+  "main_analysis" = "main_analysis.qmd",
+  "sensitivity_analysis" = "sensitivity_analysis.qmd"
+)
+params_file <- NULL
+if (length(child_params)) {
+  params_file <- tempfile(pattern = "launcher-params-", tmpdir = launch_dir, fileext = ".yml")
+  writeLines(child_params, params_file, useBytes = TRUE)
+}
+child_file <- notebook_files[[params$notebook]]
+child_output <- paste0(params$notebook, "_from_launcher.html")
+log_file <- file.path(launch_dir, paste0(params$notebook, "_render.log"))
+args <- c("render", shQuote(child_file),
+          "--output-dir", shQuote(launch_dir),
+          "--output", shQuote(child_output))
+if (!is.null(params_file)) args <- c(args, "--execute-params", shQuote(params_file))
+render_messages <- system2("quarto", args, stdout = log_file, stderr = TRUE)
+status <- attr(render_messages, "status")
+if (is.null(status)) status <- 0L
+if (length(render_messages)) {
+  log_connection <- file(log_file, open = "a", encoding = "UTF-8")
+  writeLines(as.character(render_messages), log_connection, useBytes = TRUE)
+  close(log_connection)
+}
+if (!is.null(params_file)) unlink(params_file)
+
+if (as.integer(status) != 0L) {
+  stop("Rendering ", child_file, " failed. See ", log_file, " for details.")
+}
+
+output_file <- file.path(launch_dir, child_output)
+cat("Rendered ", child_file, " successfully.\n\n", sep = "")
+cat("Output: `", normalizePath(output_file, winslash = "/", mustWork = FALSE), "`\n\n", sep = "")
+cat("Render log: `", normalizePath(log_file, winslash = "/", mustWork = FALSE), "`", sep = "")
+```
