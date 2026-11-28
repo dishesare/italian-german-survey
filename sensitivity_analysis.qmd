@@ -1,0 +1,950 @@
+---
+title: "FSS sensitivity analysis"
+format:
+  html:
+    toc: true
+    code-fold: true
+params:
+  datasets: human,digital_twins,synthetic_population
+  human_path: data/clean/clean_long.csv
+  digital_twins_path: data/derived/digita_long_11_27-NOTFINSHED.csv
+  synthetic_population_path: data/derived/syntethic_long_11_27.csv
+  output_path: output/fss_analysis
+  run_sensitivity: true
+  proposal_registry_path: synthetic_packages/FSS_extended_randomized_package_proposals.csv
+---
+
+This report runs the shared primary models and the sensitivity analysis directly from embedded R code. The original sensitivity sections are retained in their original order. Generated moderator fields remain labeled as profile values and do not become survey responses by appearing in a sensitivity table.
+
+```{r}
+#| label: sensitivity-setup
+#| echo: false
+
+project_root <- normalizePath(".", mustWork = TRUE)
+selected_datasets <- trimws(strsplit(params$datasets, ",", fixed = TRUE)[[1]])
+if (!length(selected_datasets) || anyDuplicated(selected_datasets)) stop("Select one or more unique dataset names.")
+dataset_paths <- list(human = params$human_path, digital_twins = params$digital_twins_path,
+                      synthetic_population = params$synthetic_population_path)
+if (any(!selected_datasets %in% names(dataset_paths))) stop("Unknown dataset name in `datasets` parameter.")
+moderator_origin <- tibble::tibble(
+  dataset = selected_datasets,
+  source = dplyr::case_when(
+    dataset == "human" ~ "measured human survey responses",
+    dataset == "digital_twins" ~ "copied baseline characteristics of matched human profiles; not twin-generated answers",
+    dataset == "synthetic_population" ~ "generated profile values; C1b unavailable"
+  )
+)
+data_paths <- lapply(dataset_paths[selected_datasets], function(path) {
+  path <- path.expand(path)
+  if (grepl("^(/|[A-Za-z]:[/\\\\])", path)) path else file.path(project_root, path)
+})
+output_path <- if (grepl("^(/|[A-Za-z]:[/\\\\])", params$output_path)) params$output_path else file.path(project_root, params$output_path)
+required_packages <- c("readr", "dplyr", "cregg", "ggplot2")
+if (isTRUE(params$run_sensitivity)) required_packages <- c(required_packages, "tidyr", "purrr", "sandwich")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) stop("Install required R packages first: ", paste(missing_packages, collapse = ", "))
+```
+
+```{r}
+#| label: moderator-origin
+#| echo: false
+moderator_origin
+```
+
+```{r}
+#| label: shared-model-functions
+#| echo: false
+# Shared analysis code. Each dataset is estimated separately; comparison plots
+# display estimates together without pooling observations across datasets.
+
+attribute_levels <- list(
+  target = c("All households", "Lowest-income third"),
+  form = c("Cash payment", "Energy bill discount", "Grocery voucher"),
+  cost = c("Low", "Medium", "High"),
+  financing = c(
+    "New national debt",
+    "Joint EU borrowing",
+    "Smaller pension increase",
+    "Tax surcharge top 5%"
+  )
+)
+
+required_columns <- c(
+  "id", "task", "profile", "target", "form", "cost", "financing",
+  "chosen", "country", "identical_pair"
+)
+
+feature_labels <- list(
+  target = "Target group",
+  form = "Benefit form",
+  cost = "Total cost",
+  financing = "Financing"
+)
+choice_formula <- chosen ~ target + form + cost + financing
+
+read_analysis_data <- function(dataset, path) {
+  if (!file.exists(path)) stop("Input file does not exist: ", path)
+
+  raw <- readr::read_csv(path, show_col_types = FALSE)
+  missing <- setdiff(required_columns, names(raw))
+  if (length(missing)) {
+    stop("", dataset, " input is missing columns: ", paste(missing, collapse = ", "))
+  }
+
+  data <- raw |>
+    dplyr::mutate(
+      id = as.character(id),
+      task = as.character(task),
+      country = factor(country, levels = c("DE", "IT")),
+      profile = factor(profile, levels = c("A", "B")),
+      dplyr::across(
+        dplyr::all_of(names(attribute_levels)),
+        ~ factor(.x, levels = attribute_levels[[dplyr::cur_column()]])
+      ),
+      chosen = as.integer(as.character(chosen)),
+      identical_pair = toupper(as.character(identical_pair)) %in% c("TRUE", "1")
+    )
+
+  if (anyNA(data$chosen) || any(!data$chosen %in% c(0L, 1L))) {
+    stop(dataset, " input has missing or invalid `chosen` values.")
+  }
+  factor_columns <- c("country", names(attribute_levels))
+  invalid_factors <- factor_columns[vapply(data[factor_columns], anyNA, logical(1))]
+  if (length(invalid_factors)) {
+    stop(dataset, " input has unrecognized values in: ", paste(invalid_factors, collapse = ", "))
+  }
+
+  data
+}
+
+analyze_one_dataset <- function(dataset, path, output_path) {
+  data <- read_analysis_data(dataset, path)
+  eligible_data <- dplyr::filter(data, !identical_pair) |>
+    dplyr::mutate(dplyr::across(dplyr::all_of(names(attribute_levels)), droplevels))
+
+  task_check <- eligible_data |>
+    dplyr::group_by(id, task) |>
+    dplyr::summarise(n_rows = dplyr::n(), n_chosen = sum(chosen), .groups = "drop")
+  if (!nrow(task_check) || any(task_check$n_rows != 2L) || any(task_check$n_chosen != 1L)) {
+    stop(dataset, " input must have two alternatives and exactly one choice per retained task.")
+  }
+
+  task_spec <- "all_human_tasks"
+  estimation_data <- eligible_data
+  if (dataset %in% c("digital_twins", "synthetic_population")) {
+    if (!"pair_role" %in% names(eligible_data)) {
+      stop(dataset, " needs pair_role metadata to select the 16 base tasks as primary.")
+    }
+    estimation_data <- dplyr::filter(eligible_data, pair_role == "base") |>
+      dplyr::mutate(dplyr::across(dplyr::all_of(names(attribute_levels)), droplevels))
+    task_spec <- "16_base_tasks"
+  }
+  primary_check <- estimation_data |>
+    dplyr::group_by(id, task) |>
+    dplyr::summarise(n_rows = dplyr::n(), n_chosen = sum(chosen), .groups = "drop")
+  if (!nrow(primary_check) || any(primary_check$n_rows != 2L) || any(primary_check$n_chosen != 1L)) {
+    stop(dataset, " primary specification must have two alternatives and one choice per task.")
+  }
+
+  results <- list(
+    pooled_amce = cregg::cj(
+      estimation_data, choice_formula, id = ~ id, feature_labels = feature_labels
+    ),
+    pooled_marginal_means = cregg::cj(
+      estimation_data, choice_formula, id = ~ id, feature_labels = feature_labels,
+      estimate = "mm", h0 = 0.5
+    ),
+    amce_by_country = cregg::cj(
+      estimation_data, choice_formula, id = ~ id, feature_labels = feature_labels,
+      by = ~ country
+    ),
+    marginal_means_by_country = cregg::cj(
+      estimation_data, choice_formula, id = ~ id, feature_labels = feature_labels,
+      estimate = "mm", by = ~ country, h0 = 0.5
+    )
+  )
+
+  dataset_dir <- file.path(output_path, dataset)
+  dir.create(dataset_dir, recursive = TRUE, showWarnings = FALSE)
+  for (name in names(results)) {
+    readr::write_csv(tibble::as_tibble(results[[name]]), file.path(dataset_dir, paste0(name, ".csv")))
+  }
+
+  summary <- tibble::tibble(
+    dataset = dataset,
+    input_file = path,
+    respondents_or_profiles = dplyr::n_distinct(estimation_data$id),
+      task_spec = task_spec,
+      retained_tasks = nrow(primary_check),
+      eligible_tasks_before_task_specification = nrow(task_check),
+    dropped_identical_tasks = sum(data$identical_pair) / 2,
+    alternative_rows_analyzed = nrow(estimation_data)
+  )
+  readr::write_csv(summary, file.path(dataset_dir, "sample_summary.csv"))
+
+  results <- lapply(results, function(x) {
+    as.data.frame(x) |>
+      dplyr::mutate(dataset = dataset, .before = 1)
+  })
+
+  message(
+    dataset, ": analyzed ", dplyr::n_distinct(estimation_data$id),
+    " respondents/profiles; results saved in ", dataset_dir
+  )
+  list(data = estimation_data, all_data = eligible_data, estimates = results)
+}
+
+comparison_plot <- function(data, estimate_type, by_country = FALSE) {
+  if (by_country) {
+    data <- dplyr::filter(data, !is.na(country))
+  }
+  range_data <- dplyr::filter(data, !is.na(lower), !is.na(upper))
+  dodge <- ggplot2::position_dodge(width = 0.65)
+
+  p <- ggplot2::ggplot(
+    data,
+    ggplot2::aes(x = estimate, y = level, colour = dataset, group = dataset)
+  ) +
+    ggplot2::geom_errorbar(
+      data = range_data,
+      ggplot2::aes(xmin = lower, xmax = upper),
+      position = dodge, width = 0.16, orientation = "y"
+    ) +
+    ggplot2::geom_point(position = dodge, size = 1.8) +
+    ggplot2::facet_wrap(~ feature, scales = "free_y", ncol = 2) +
+    ggplot2::labs(
+      x = if (estimate_type == "amce") "AMCE (95% confidence interval)" else "Marginal mean (95% confidence interval)",
+      y = NULL, colour = "Dataset"
+    ) +
+    ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(legend.position = "bottom", panel.grid.minor = ggplot2::element_blank())
+
+  if (estimate_type == "amce") {
+    p <- p + ggplot2::geom_vline(xintercept = 0, linetype = "dashed", colour = "grey45")
+  } else {
+    p <- p + ggplot2::geom_vline(xintercept = 0.5, linetype = "dashed", colour = "grey45") +
+      ggplot2::coord_cartesian(xlim = c(0, 1))
+  }
+  if (by_country) p <- p + ggplot2::facet_grid(country ~ feature, scales = "free_y")
+  p
+}
+
+write_comparison_plots <- function(estimate_list, output_path) {
+  comparisons_dir <- file.path(output_path, "comparisons")
+  dir.create(comparisons_dir, recursive = TRUE, showWarnings = FALSE)
+
+  for (kind in c("pooled_amce", "pooled_marginal_means", "amce_by_country", "marginal_means_by_country")) {
+    estimates <- dplyr::bind_rows(lapply(estimate_list, `[[`, kind))
+    is_country <- grepl("by_country$", kind)
+    measure <- if (grepl("amce", kind)) "amce" else "mm"
+    plot <- comparison_plot(estimates, estimate_type = measure, by_country = is_country)
+    ggplot2::ggsave(
+      filename = file.path(comparisons_dir, paste0(kind, ".png")),
+      plot = plot, width = if (is_country) 12 else 10,
+      height = if (is_country) 8 else 6, dpi = 200
+    )
+  }
+}
+
+run_fss_analysis <- function(selected_datasets, data_paths, output_path) {
+  supported <- c("human", "digital_twins", "synthetic_population")
+  if (!length(selected_datasets) || anyDuplicated(selected_datasets)) {
+    stop("Select one or more unique datasets.")
+  }
+  unknown <- setdiff(selected_datasets, supported)
+  if (length(unknown)) stop("Unknown dataset name(s): ", paste(unknown, collapse = ", "))
+  if (!all(selected_datasets %in% names(data_paths))) {
+    stop("Provide a CSV path for each selected dataset.")
+  }
+
+  dir.create(output_path, recursive = TRUE, showWarnings = FALSE)
+  failure_file <- file.path(output_path, "dataset_failures.csv")
+  if (file.exists(failure_file)) unlink(failure_file)
+  run_results <- list()
+  run_failures <- list()
+  for (dataset in selected_datasets) {
+    result <- tryCatch(
+      analyze_one_dataset(dataset, data_paths[[dataset]], output_path),
+      error = function(e) {
+        run_failures[[dataset]] <<- conditionMessage(e)
+        message(dataset, " failed: ", conditionMessage(e))
+        NULL
+      }
+    )
+    if (!is.null(result)) run_results[[dataset]] <- result
+  }
+  if (!length(run_results)) {
+    stop("No dataset completed successfully. See the dataset-specific errors above.")
+  }
+  if (length(run_failures)) {
+    readr::write_csv(
+      tibble::tibble(dataset = names(run_failures), error = unlist(run_failures)),
+      failure_file
+    )
+  }
+
+  estimate_list <- lapply(run_results, `[[`, "estimates")
+  write_comparison_plots(estimate_list, output_path)
+  message("Joint comparison graphs saved under ", file.path(output_path, "comparisons"))
+
+  list(
+    data_by_dataset = lapply(run_results, `[[`, "data"),
+    all_data_by_dataset = lapply(run_results, `[[`, "all_data"),
+    estimates_by_dataset = estimate_list,
+    failures = run_failures
+  )
+}
+
+```
+
+```{r}
+#| label: run-primary-models
+#| echo: false
+run_result <- run_fss_analysis(selected_datasets, data_paths, output_path)
+data_by_dataset <- run_result$data_by_dataset
+full_data_by_dataset <- run_result$all_data_by_dataset
+estimates_by_dataset <- run_result$estimates_by_dataset
+selected_datasets <- names(data_by_dataset)
+data_paths <- data_paths[selected_datasets]
+```
+
+```{r}
+#| label: sensitivity-analysis-sections
+#| echo: false
+if (isTRUE(params$run_sensitivity)) {
+# Reproducible sensitivity analyses for the FSS package-choice project.
+# The runner uses this same code after primary models are prepared.
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(readr)
+  library(tidyr)
+  library(purrr)
+  library(cregg)
+  library(sandwich)
+})
+
+set.seed(20261127)
+bootstrap_reps <- 2000L
+sensitivity_dir <- file.path(output_path, "sensitivity")
+dir.create(sensitivity_dir, recursive = TRUE, showWarnings = FALSE)
+write_sens <- function(x, name) readr::write_csv(as_tibble(x), file.path(sensitivity_dir, name), na = "")
+attrs <- c("target", "form", "cost", "financing")
+f_cj <- chosen ~ target + form + cost + financing
+f_labels <- list(target = "Target group", form = "Benefit form", cost = "Total cost", financing = "Financing")
+focal_level <- "Joint EU borrowing"
+reference_level <- "New national debt"
+
+analysis_data <- data_by_dataset
+full_analysis_data <- if (exists("full_data_by_dataset")) full_data_by_dataset else data_by_dataset
+if (!all(c("human", "digital_twins", "synthetic_population") %in% selected_datasets)) {
+  message("Sensitivity analyses use only the datasets selected for this render.")
+}
+
+get_cj <- function(data, estimate = "amce", by = NULL) {
+  data <- data |> mutate(across(all_of(attrs), droplevels))
+  if (is.null(by)) {
+    if (estimate == "mm") {
+      cregg::cj(data, f_cj, id = ~ id, feature_labels = f_labels, estimate = "mm", h0 = 0.5) |> as_tibble()
+    } else {
+      cregg::cj(data, f_cj, id = ~ id, feature_labels = f_labels) |> as_tibble()
+    }
+  } else if (estimate == "mm_difference") {
+    cregg::cj(data, f_cj, id = ~ id, feature_labels = f_labels,
+              estimate = "mm_differences", by = reformulate(by)) |> as_tibble()
+  } else {
+    cregg::cj(data, f_cj, id = ~ id, feature_labels = f_labels,
+              by = reformulate(by)) |> as_tibble()
+  }
+}
+
+one_choice_per_task <- function(data, label) {
+  check <- data |>
+    group_by(id, task) |>
+    summarise(n_rows = n(), n_chosen = sum(chosen), .groups = "drop")
+  if (!nrow(check) || any(check$n_rows != 2L) || any(check$n_chosen != 1L)) {
+    stop(label, " has tasks without exactly two alternatives and one selected alternative.")
+  }
+  invisible(check)
+}
+
+# 1. Compare the complete human sample with the exact 190-person twin-matched subset.
+if (all(c("human", "digital_twins") %in% selected_datasets)) {
+  human <- analysis_data$human
+  twin_ids <- unique(as.character(analysis_data$digital_twins$id))
+  matched <- human |> filter(as.character(id) %in% twin_ids)
+  if (n_distinct(matched$id) != length(twin_ids)) stop("Digital-twin IDs do not map one-to-one to human IDs.")
+  rows <- list()
+  for (kind in c("amce", "mm")) {
+    full_est <- get_cj(human, kind) |> mutate(sample = "all_203")
+    match_est <- get_cj(matched, kind) |> mutate(sample = "matched_190")
+    rows[[kind]] <- full_est |>
+      select(feature, level, full_estimate = estimate, full_se = std.error) |>
+      full_join(match_est |> select(feature, level, matched_estimate = estimate, matched_se = std.error),
+                by = c("feature", "level")) |>
+      mutate(statistic = kind, difference_matched_minus_full = matched_estimate - full_estimate,
+             n_full = n_distinct(human$id), n_matched = n_distinct(matched$id))
+  }
+  write_sens(bind_rows(rows), "01_human_full_vs_twin_matched.csv")
+}
+
+# 2. Validate the 16-base/8-mirror task structure, compare specifications, and
+#    check choice consistency for the same package across reversed displays.
+proposal_path <- path.expand(params$proposal_registry_path)
+if (!grepl("^(/|[A-Za-z]:[/\\])", proposal_path)) proposal_path <- file.path(project_root, proposal_path)
+proposal <- if (file.exists(proposal_path)) read_csv(proposal_path, show_col_types = FALSE) else NULL
+design_checks <- list()
+task_estimates <- list()
+mirror_results <- list()
+for (dataset in intersect(c("digital_twins", "synthetic_population"), selected_datasets)) {
+  d <- full_analysis_data[[dataset]]
+  if (!all(c("pair_role", "pair_id", "proposal_id", "mirror_of", "display_order") %in% names(d))) {
+    stop(dataset, " lacks proposal/mirror metadata required for design sensitivity.")
+  }
+  tl <- d |> distinct(id, task, country, proposal_id, pair_id, pair_role, mirror_of, display_order)
+  per_profile <- tl |> count(id, pair_role) |> pivot_wider(names_from = pair_role, values_from = n, values_fill = 0)
+  if (any(per_profile$base != 16L) || any(per_profile$mirror != 8L)) {
+    stop(dataset, " does not have exactly 16 base and 8 mirror tasks for every profile.")
+  }
+  paired <- tl |> filter(pair_role == "mirror") |>
+    select(id, pair_id, mirror_proposal = proposal_id, mirror_of, mirror_order = display_order) |>
+    inner_join(tl |> filter(pair_role == "base") |>
+                 select(id, pair_id, base_proposal = proposal_id, base_order = display_order),
+               by = c("id", "pair_id"))
+  if (nrow(paired) != 8L * n_distinct(tl$id) || any(paired$mirror_of != paired$base_proposal) ||
+      any(paired$mirror_order == paired$base_order)) {
+    stop(dataset, " mirror links or reversed display orders failed validation.")
+  }
+  if (!is.null(proposal)) {
+    canonical <- proposal |> distinct(proposal_id, pair_id, pair_role, mirror_of)
+    observed <- tl |> distinct(proposal_id, pair_id, pair_role, mirror_of)
+    if (nrow(anti_join(observed, canonical, by = c("proposal_id", "pair_id", "pair_role", "mirror_of"))) > 0L) {
+      stop(dataset, " contains proposal metadata not present in FSS_extended_randomized_package_proposals.csv.")
+    }
+  }
+  offered_pairs <- d |>
+    distinct(id, pair_id, pair_role, target, form, cost, financing) |>
+    mutate(package_signature = paste(as.character(target), as.character(form), as.character(cost), as.character(financing), sep = " | ")) |>
+    group_by(id, pair_id, pair_role) |>
+    summarise(pair_signature = paste(sort(package_signature), collapse = " || "), .groups = "drop") |>
+    pivot_wider(names_from = pair_role, values_from = pair_signature) |>
+    filter(!is.na(base) & !is.na(mirror))
+  same_offered_pairs <- nrow(offered_pairs) == 8L * n_distinct(tl$id) &&
+    all(offered_pairs$base == offered_pairs$mirror)
+  if (!same_offered_pairs) stop(dataset, " base/mirror tasks do not contain the same two package identities.")
+  base <- d |> filter(pair_role == "base") |> mutate(task_spec = "16_base_tasks")
+  all24 <- d |> mutate(task_spec = "all_24_tasks")
+  one_choice_per_task(base, paste(dataset, "base tasks"))
+  for (spec in list(base = base, all24 = all24)) {
+    label <- unique(spec$task_spec)
+    est <- get_cj(spec, "amce") |>
+      filter(feature == "Financing") |>
+      mutate(dataset = dataset, task_spec = label,
+             n_profiles = n_distinct(spec$id), n_tasks = n_distinct(paste(spec$id, spec$task)))
+    task_estimates[[paste(dataset, label, sep = "_")]] <- est
+  }
+
+  selected <- d |>
+    filter(chosen == 1L) |>
+    transmute(id = as.character(id), task = as.character(task),
+              selected_key = paste(as.character(target), as.character(form), as.character(cost), as.character(financing), sep = " | "),
+              selected_profile = as.character(profile))
+  mirror_task <- tl |>
+    left_join(selected, by = c("id", "task"))
+  mirrors <- mirror_task |> filter(pair_role == "mirror") |>
+    select(id, country, pair_id, mirror_task = task, mirror_proposal = proposal_id,
+           mirror_order = display_order, mirror_key = selected_key, mirror_first = selected_profile)
+  bases <- mirror_task |> filter(pair_role == "base") |>
+    select(id, pair_id, base_task = task, base_proposal = proposal_id,
+           base_order = display_order, base_key = selected_key, base_first = selected_profile)
+  paired_choices <- mirrors |> inner_join(bases, by = c("id", "pair_id")) |>
+    mutate(same_package_chosen = mirror_key == base_key,
+           first_displayed_base = base_first == substr(base_order, 1L, 1L),
+           first_displayed_mirror = mirror_first == substr(mirror_order, 1L, 1L))
+  mirror_results[[dataset]] <- paired_choices |>
+    summarise(dataset = dataset, n_profiles = n_distinct(id), n_mirrored_pairs = n(),
+              same_package_agreement = mean(same_package_chosen),
+              first_choice_base = mean(first_displayed_base),
+              first_choice_mirror = mean(first_displayed_mirror))
+  mirror_results[[paste0(dataset, "_country")]] <- paired_choices |>
+    group_by(country) |>
+    summarise(dataset = dataset, n_profiles = n_distinct(id), n_mirrored_pairs = n(),
+              same_package_agreement = mean(same_package_chosen),
+              first_choice_base = mean(first_displayed_base),
+              first_choice_mirror = mean(first_displayed_mirror), .groups = "drop")
+  design_checks[[dataset]] <- tibble(
+    dataset = dataset, profiles = n_distinct(tl$id), base_tasks = sum(tl$pair_role == "base"),
+    mirror_tasks = sum(tl$pair_role == "mirror"), tasks_per_profile = nrow(tl) / n_distinct(tl$id),
+    mirrored_pair_links = nrow(paired), proposal_file_validated = !is.null(proposal),
+    same_offered_package_pairs_validated = same_offered_pairs
+  )
+}
+if (length(design_checks)) {
+  write_sens(bind_rows(design_checks), "02_task_design_validation.csv")
+  task_amce <- bind_rows(task_estimates)
+  write_sens(task_amce, "02_financing_amce_16_vs_24_tasks.csv")
+  task_delta <- task_amce |>
+    filter(level == focal_level) |>
+    select(dataset, feature, level, task_spec, estimate) |>
+    pivot_wider(names_from = task_spec, values_from = estimate) |>
+    mutate(all_24_minus_base_16 = all_24_tasks - `16_base_tasks`)
+  write_sens(task_delta, "02_financing_amce_task_specification_difference.csv")
+  write_sens(bind_rows(mirror_results), "02_mirror_choice_consistency.csv")
+}
+
+# 2b. Re-estimate choices using only the reversed-display mirror tasks, and
+#     compare them with the exact same package pairs in their original display.
+#     This isolates display reversal from differences in which packages were offered.
+mirror_only_estimates <- list()
+mirror_role_differences <- list()
+for (dataset in intersect(c("digital_twins", "synthetic_population"), selected_datasets)) {
+  all_tasks <- full_analysis_data[[dataset]]
+  mirror_pairs <- all_tasks |>
+    filter(pair_role == "mirror") |>
+    distinct(id, pair_id)
+  matched_tasks <- all_tasks |>
+    semi_join(mirror_pairs, by = c("id", "pair_id")) |>
+    filter(pair_role %in% c("base", "mirror")) |>
+    mutate(task_role = factor(if_else(pair_role == "base", "matched_base", "mirror"),
+                              levels = c("matched_base", "mirror")))
+
+  role_counts <- matched_tasks |>
+    distinct(id, task, pair_id, task_role) |>
+    count(id, task_role, name = "tasks")
+  if (nrow(role_counts) != 2L * n_distinct(matched_tasks$id) || any(role_counts$tasks != 8L)) {
+    stop(dataset, " must have eight matched base tasks and eight mirror tasks per profile.")
+  }
+  one_choice_per_task(matched_tasks, paste(dataset, "matched base/mirror tasks"))
+
+  primary_base <- analysis_data[[dataset]]
+  matched_base <- filter(matched_tasks, task_role == "matched_base")
+  mirrors <- filter(matched_tasks, task_role == "mirror")
+  specifications <- list(primary_base_16 = primary_base,
+                         matched_base_8 = matched_base,
+                         mirror_8 = mirrors)
+  for (kind in c("amce", "mm")) {
+    for (specification in names(specifications)) {
+      d_spec <- specifications[[specification]]
+      mirror_only_estimates[[paste(dataset, kind, specification, sep = "_")]] <- get_cj(d_spec, kind) |>
+        mutate(dataset = dataset, statistic = kind, specification = specification,
+               n_profiles = n_distinct(d_spec$id),
+               n_tasks = n_distinct(paste(d_spec$id, d_spec$task)))
+    }
+    contrast_kind <- if (kind == "amce") "amce_differences" else "mm_differences"
+    mirror_role_differences[[paste(dataset, kind, sep = "_")]] <-
+      cregg::cj(matched_tasks, f_cj, id = ~ id, feature_labels = f_labels,
+                estimate = contrast_kind, by = ~ task_role) |>
+      as_tibble() |>
+      mutate(dataset = dataset, statistic = kind,
+             comparison = "mirror_8_minus_matched_base_8",
+             n_profiles = n_distinct(matched_tasks$id),
+             n_tasks_per_role = 8L)
+  }
+}
+if (length(mirror_only_estimates)) {
+  write_sens(bind_rows(mirror_only_estimates), "02b_mirror_only_estimates.csv")
+  write_sens(bind_rows(mirror_role_differences), "02b_mirror_vs_matched_base_differences.csv")
+}
+
+# 3. Respondent/profile-cluster bootstrap. Cluster sufficient statistics make
+#    each draw equivalent to resampling complete profile records with replacement.
+cluster_boot <- function(data, reps = bootstrap_reps, seed = 20261127L) {
+  set.seed(seed)
+  data <- data |> mutate(id = as.character(id), country = factor(country, levels = c("DE", "IT"))) |>
+    mutate(across(all_of(attrs), droplevels))
+  pooled_formula <- chosen ~ target + form + cost + financing
+  gap_formula <- chosen ~ target + form + cost + financing * country
+  x_pool <- model.matrix(pooled_formula, data)
+  x_gap <- model.matrix(gap_formula, data)
+  y <- data$chosen
+  clusters <- data |> distinct(id, country) |> arrange(country, id)
+  if (anyDuplicated(clusters$id)) stop("A respondent/profile is assigned to multiple countries.")
+  id_index <- match(data$id, clusters$id)
+  split_rows <- split(seq_len(nrow(data)), id_index)
+  suff <- function(x) {
+    xtx <- t(vapply(split_rows, function(ix) as.vector(crossprod(x[ix, , drop = FALSE])), numeric(ncol(x)^2)))
+    xty <- t(vapply(split_rows, function(ix) as.vector(crossprod(x[ix, , drop = FALSE], y[ix])), numeric(ncol(x))))
+    list(xtx = xtx, xty = xty, columns = colnames(x))
+  }
+  s_pool <- suff(x_pool); s_gap <- suff(x_gap)
+  coefficient <- function(s, weights, name) {
+    p <- length(s$columns)
+    gram <- matrix(as.vector(crossprod(weights, s$xtx)), nrow = p, ncol = p)
+    rhs <- as.vector(crossprod(weights, s$xty))
+    b <- tryCatch(solve(gram, rhs), error = function(e) rep(NA_real_, p))
+    unname(b[match(name, s$columns)])
+  }
+  base_pool <- lm(pooled_formula, data = data)
+  base_gap <- lm(gap_formula, data = data)
+  vc_pool <- sandwich::vcovCL(base_pool, cluster = data$id)
+  vc_gap <- sandwich::vcovCL(base_gap, cluster = data$id)
+  pool_name <- "financingJoint EU borrowing"
+  gap_name <- "financingJoint EU borrowing:countryIT"
+  base <- tibble(
+    estimand = c("EU borrowing AMCE vs national debt, pooled", "IT minus DE difference in that AMCE"),
+    estimate = c(coef(base_pool)[pool_name], coef(base_gap)[gap_name]),
+    cluster_se = c(sqrt(diag(vc_pool))[pool_name], sqrt(diag(vc_gap))[gap_name])
+  ) |>
+    mutate(cluster_lower = estimate - 1.96 * cluster_se, cluster_upper = estimate + 1.96 * cluster_se)
+  countries <- split(seq_len(nrow(clusters)), clusters$country)
+  draws <- matrix(NA_real_, nrow = reps, ncol = 2,
+                  dimnames = list(NULL, c("pooled_amce", "it_minus_de_amce")))
+  for (b in seq_len(reps)) {
+    sampled <- unlist(lapply(countries, function(ix) sample(ix, length(ix), replace = TRUE)), use.names = FALSE)
+    weights <- tabulate(sampled, nbins = nrow(clusters))
+    draws[b, 1] <- coefficient(s_pool, weights, pool_name)
+    draws[b, 2] <- coefficient(s_gap, weights, gap_name)
+  }
+  draw_long <- as_tibble(draws) |>
+    mutate(draw = seq_len(reps)) |>
+    pivot_longer(-draw, names_to = "key", values_to = "bootstrap_estimate")
+  keys <- tibble(key = c("pooled_amce", "it_minus_de_amce"), estimand = base$estimand)
+  intervals <- draw_long |>
+    left_join(keys, by = "key") |>
+    group_by(key, estimand) |>
+    summarise(
+      requested_draws = reps, successful_draws = sum(is.finite(bootstrap_estimate)),
+      failed_draws = requested_draws - successful_draws,
+      percentile_lower = if (successful_draws) quantile(bootstrap_estimate[is.finite(bootstrap_estimate)], .025, names = FALSE) else NA_real_,
+      percentile_upper = if (successful_draws) quantile(bootstrap_estimate[is.finite(bootstrap_estimate)], .975, names = FALSE) else NA_real_,
+      .groups = "drop"
+    ) |>
+    left_join(base, by = "estimand") |>
+    mutate(dataset = unique(data$dataset), n_profiles = n_distinct(data$id),
+           task_spec = if (unique(data$dataset) %in% c("digital_twins", "synthetic_population")) "16_base_tasks" else "human_all_tasks",
+           seed = seed)
+  list(summary = intervals, draws = draw_long |> left_join(keys, by = "key") |> mutate(dataset = unique(data$dataset)))
+}
+
+bootstrap_summaries <- list(); bootstrap_draws <- list()
+for (dataset in intersect(c("human", "digital_twins", "synthetic_population"), selected_datasets)) {
+  d <- analysis_data[[dataset]] |> mutate(dataset = dataset)
+  boot <- cluster_boot(d, reps = bootstrap_reps, seed = 20261127L)
+  bootstrap_summaries[[dataset]] <- boot$summary
+  bootstrap_draws[[dataset]] <- boot$draws
+}
+if (length(bootstrap_summaries)) {
+  write_sens(bind_rows(bootstrap_summaries), "03_cluster_bootstrap_intervals.csv")
+  write_sens(bind_rows(bootstrap_draws), "03_cluster_bootstrap_draws.csv")
+}
+
+if ("human" %in% selected_datasets) {
+  loo_data <- analysis_data$human
+  f_pool <- chosen ~ target + form + cost + financing
+  f_gap <- chosen ~ target + form + cost + financing * country
+  point_pool <- coef(lm(f_pool, data = loo_data))["financingJoint EU borrowing"]
+  point_gap <- coef(lm(f_gap, data = loo_data))["financingJoint EU borrowing:countryIT"]
+  ids <- unique(as.character(loo_data$id))
+  loo <- map_dfr(ids, function(omit_id) {
+    x <- loo_data |> filter(as.character(id) != omit_id) |>
+      mutate(across(all_of(attrs), droplevels), country = factor(country, levels = c("DE", "IT")))
+    b_pool <- tryCatch(coef(lm(f_pool, data = x))["financingJoint EU borrowing"], error = function(e) NA_real_)
+    b_gap <- tryCatch(coef(lm(f_gap, data = x))["financingJoint EU borrowing:countryIT"], error = function(e) NA_real_)
+    tibble(omitted_id = omit_id, country = as.character(first(loo_data$country[as.character(loo_data$id) == omit_id])),
+           estimand = c("pooled EU borrowing AMCE vs national debt", "IT minus DE AMCE gap"),
+           full_sample_estimate = c(point_pool, point_gap),
+           leave_one_out_estimate = c(b_pool, b_gap),
+           change = leave_one_out_estimate - full_sample_estimate)
+  }) |>
+    group_by(estimand) |>
+    mutate(abs_change = abs(change), max_abs_change_for_estimand = max(abs_change, na.rm = TRUE)) |>
+    ungroup()
+  write_sens(loo, "03_human_leave_one_respondent_out.csv")
+}
+
+# 4. Effect of including identical human package tasks.
+if ("human" %in% selected_datasets && !is.null(data_paths$human)) {
+  raw_factor_levels <- list(
+    target = c("All households", "Lowest-income third"),
+    form = c("Cash payment", "Energy bill discount", "Grocery voucher"),
+    cost = c("Low", "Medium", "High"),
+    financing = c("New national debt", "Joint EU borrowing", "Smaller pension increase", "Tax surcharge top 5%")
+  )
+  raw_human <- read_csv(data_paths$human, show_col_types = FALSE) |>
+    mutate(id = as.character(id), chosen = as.integer(as.character(chosen)),
+           country = factor(country, levels = c("DE", "IT")),
+           across(all_of(attrs), ~ factor(.x, levels = raw_factor_levels[[cur_column()]])))
+  raw_human$identical_pair <- toupper(as.character(raw_human$identical_pair)) %in% c("TRUE", "1")
+  without <- raw_human |> filter(!identical_pair)
+  with <- raw_human
+  one_choice_per_task(with, "Human data including identical tasks")
+  compare_identical <- function(x, label) get_cj(x, "amce") |>
+    filter(feature == "Financing") |>
+    mutate(specification = label, n_respondents = n_distinct(x$id), n_tasks = n_distinct(paste(x$id, x$task)))
+  ident <- bind_rows(compare_identical(without, "exclude_identical_primary"),
+                     compare_identical(with, "include_identical_sensitivity")) |>
+    select(specification, feature, level, estimate, std.error, lower, upper, n_respondents, n_tasks)
+  ident <- ident |> group_by(feature, level) |>
+    mutate(change_from_excluding = estimate - estimate[specification == "exclude_identical_primary"][1]) |>
+    ungroup()
+  write_sens(ident, "04_identical_human_tasks.csv")
+}
+
+# 5. Attribute-combination support by country and task specification.
+support_rows <- list()
+for (dataset in selected_datasets) {
+  d <- full_analysis_data[[dataset]]
+  specs <- if (dataset %in% c("digital_twins", "synthetic_population")) {
+    list(all_24_tasks = d, base_16_tasks = filter(d, pair_role == "base"))
+  } else list(human_8_tasks = d)
+  for (spec_name in names(specs)) {
+    dd <- specs[[spec_name]]
+    support_rows[[paste(dataset, spec_name)]] <- dd |>
+      filter(profile == "A") |>
+      count(country, across(all_of(attrs)), name = "task_count") |>
+      mutate(dataset = dataset, task_spec = spec_name)
+  }
+}
+support <- bind_rows(support_rows)
+support_flag <- support |>
+  group_by(country, across(all_of(attrs))) |>
+  summarise(n_dataset_specs = n_distinct(paste(dataset, task_spec)),
+            support_labels = paste(sort(unique(paste(dataset, task_spec, sep = ":"))), collapse = "; "),
+            .groups = "drop")
+support <- support |>
+  left_join(support_flag, by = c("country", attrs)) |>
+  mutate(common_to_all_selected_specs = n_dataset_specs == length(support_rows))
+write_sens(support, "05_attribute_combination_support.csv")
+write_sens(support_flag |> count(country, n_dataset_specs, name = "combinations") |>
+             mutate(total_possible_combinations = prod(vapply(analysis_data[[selected_datasets[1]]][attrs], nlevels, integer(1)))),
+           "05_support_summary.csv")
+common_support_by_country <- support_flag |>
+  group_by(country) |>
+  summarise(common_combinations = sum(n_dataset_specs == length(support_rows)), .groups = "drop")
+total_possible_combinations <- prod(vapply(analysis_data[[selected_datasets[1]]][attrs], nlevels, integer(1)))
+common_support_line <- paste0("Common support covers ", common_support_by_country$common_combinations[1],
+  " of ", total_possible_combinations, " possible attribute combinations in each country across the selected sample/task specifications.")
+
+# 6a. Equal country weights for pooled human AMCEs, shown as a point-estimate sensitivity.
+if ("human" %in% selected_datasets) {
+  country_est <- get_cj(analysis_data$human, "amce", by = "country") |>
+    mutate(country = as.character(BY))
+  equal_country <- country_est |>
+    group_by(feature, level) |>
+    summarise(equal_country_weighted_amce = mean(estimate, na.rm = TRUE),
+              countries_in_average = sum(is.finite(estimate)), .groups = "drop") |>
+    left_join(get_cj(analysis_data$human, "amce") |>
+                select(feature, level, observed_mix_amce = estimate), by = c("feature", "level")) |>
+    mutate(difference_equal_minus_observed = equal_country_weighted_amce - observed_mix_amce)
+  write_sens(equal_country, "06a_human_equal_country_weights.csv")
+
+  # 6b. First versus second half of the original eight human tasks.
+  block_data <- analysis_data$human |>
+    mutate(task_number = suppressWarnings(as.integer(as.character(task))),
+           task_block = factor(if_else(task_number <= 4L, "tasks_1_4", "tasks_5_8"),
+                               levels = c("tasks_1_4", "tasks_5_8")))
+  blocks <- get_cj(block_data, "amce", by = "task_block")
+  write_sens(blocks, "06b_human_task_block_financing.csv")
+
+  # 6c. Human H3 debt-burden coding alternatives (full human sample, pooled).
+  h3 <- analysis_data$human |> mutate(
+    m3_text = as.character(M3),
+    debt = financing %in% c("New national debt", "Joint EU borrowing"),
+    m3_high_low = factor(if_else(m3_text %in% c("A very large burden", "A large burden"), "high", "low"),
+                         levels = c("low", "high")),
+    m3_very_large = factor(if_else(m3_text == "A very large burden", "very_large", "other"),
+                           levels = c("other", "very_large")),
+    m3_burden = case_when(
+      m3_text == "A very large burden" ~ 4,
+      m3_text == "A large burden" ~ 3,
+      m3_text == "A small burden" ~ 2,
+      m3_text == "No burden at all" ~ 1,
+      TRUE ~ NA_real_
+    )
+  ) |> filter(!is.na(m3_burden))
+  h3_fit <- function(mod, label) {
+    formula <- as.formula(paste("chosen ~ debt *", mod))
+    model <- lm(formula, data = h3)
+    v <- sandwich::vcovCL(model, cluster = h3$id)
+    int_name <- grep(":", names(coef(model)), value = TRUE)
+    int_name <- int_name[grepl("debtTRUE", int_name) | grepl(mod, int_name)][1]
+    estimate <- coef(model)[int_name]; se <- sqrt(diag(v))[int_name]
+    tibble(coding = label, interaction = int_name, estimate = estimate, std.error = se,
+           lower = estimate - 1.96 * se, upper = estimate + 1.96 * se,
+           n_respondents = n_distinct(h3$id), n_rows = nrow(h3))
+  }
+  write_sens(bind_rows(h3_fit("m3_high_low", "high_vs_low"),
+                       h3_fit("m3_very_large", "very_large_vs_other"),
+                       h3_fit("m3_burden", "ordinal_1_to_4")),
+             "06c_human_h3_coding_sensitivity.csv")
+
+  # 6d. H4 full sample, X2-answerer sample, and X2-adjusted country gap.
+  h4 <- analysis_data$human |>
+    mutate(eu = suppressWarnings(readr::parse_number(as.character(X2))),
+           eu = if_else(eu %in% 0:10, eu, NA_real_))
+  gap_term <- "financingJoint EU borrowing:countryIT"
+  h4_fit <- function(data, formula, model_label) {
+    model <- lm(formula, data = data)
+    v <- sandwich::vcovCL(model, cluster = data$id)
+    term <- if (gap_term %in% names(coef(model))) gap_term else "financingJoint EU borrowing:eu"
+    est <- coef(model)[term]; se <- sqrt(diag(v))[term]
+    tibble(model = model_label, term = term, estimate = est, std.error = se,
+           lower = est - 1.96 * se, upper = est + 1.96 * se,
+           n_respondents = n_distinct(data$id), n_rows = nrow(data))
+  }
+  h4_complete <- h4 |> filter(!is.na(eu))
+  h4_rows <- bind_rows(
+    h4_fit(h4, chosen ~ target + form + cost + financing * country, "country_gap_all_human"),
+    h4_fit(h4_complete, chosen ~ target + form + cost + financing * country, "country_gap_x2_answerers"),
+    h4_fit(h4_complete, chosen ~ target + form + cost + financing * country + financing * eu, "country_gap_adjusted_at_x2_0")
+  )
+  write_sens(h4_rows, "06d_human_h4_x2_sensitivity.csv")
+}
+
+# 7. Age-cutoff sensitivity. The notebook defines age_cut = 29 but does not
+#    currently iterate over alternative cutoffs; this is a new, explicit check.
+if ("human" %in% selected_datasets && "age" %in% names(analysis_data$human)) {
+  age_data <- analysis_data$human |> mutate(age = suppressWarnings(as.numeric(as.character(age))))
+  cutoffs <- c(24L, 29L, 34L)
+  age_counts <- map_dfr(cutoffs, function(cut) {
+    x <- age_data |>
+      mutate(age_group = factor(if_else(age <= cut, "young", "older"), levels = c("young", "older"))) |>
+      filter(!is.na(age_group))
+    x |> distinct(id, country, age_group) |>
+      count(country, age_group, name = "n_respondents") |>
+      mutate(age_cut = cut, age_rule = paste0("young age <= ", cut, "; older age > ", cut))
+  })
+  age_results <- map_dfr(cutoffs, function(cut) {
+    x <- age_data |>
+      mutate(age_group = factor(if_else(age <= cut, "young", "older"), levels = c("young", "older"))) |>
+      filter(!is.na(age_group))
+    cregg::cj(x, f_cj, id = ~ id, feature_labels = f_labels,
+              estimate = "mm_differences", by = ~ age_group) |>
+      as_tibble() |>
+      filter(feature == "Financing") |>
+      mutate(age_cut = cut, age_rule = paste0("young age <= ", cut, "; older age > ", cut))
+  })
+  write_sens(age_results, "07_human_age_cutoff_sensitivity.csv")
+  write_sens(age_counts, "07_human_age_cutoff_counts.csv")
+}
+
+# Short report records the main findings, operational choices, and limits.
+support_n <- if (exists("support")) nrow(support) else 0L
+fmt_pp <- function(x) ifelse(is.finite(x), sprintf("%.1f pp", 100 * x), "not estimable")
+report_findings <- character()
+if (file.exists(file.path(sensitivity_dir, "01_human_full_vs_twin_matched.csv"))) {
+  matched_summary <- read_csv(file.path(sensitivity_dir, "01_human_full_vs_twin_matched.csv"), show_col_types = FALSE) |>
+    filter(statistic == "amce", feature == "Financing", level == focal_level)
+  if (nrow(matched_summary)) report_findings <- c(report_findings,
+    paste0("- Human matched-sample check: EU borrowing AMCE was ", fmt_pp(matched_summary$full_estimate),
+           " in all 203 respondents and ", fmt_pp(matched_summary$matched_estimate),
+           " in the 190 twin-matched respondents (matched minus full: ", fmt_pp(matched_summary$difference_matched_minus_full), ")."))
+}
+if (file.exists(file.path(sensitivity_dir, "02_financing_amce_task_specification_difference.csv"))) {
+  task_delta <- read_csv(file.path(sensitivity_dir, "02_financing_amce_task_specification_difference.csv"), show_col_types = FALSE)
+  report_findings <- c(report_findings, vapply(seq_len(nrow(task_delta)), function(i) {
+    paste0("- ", task_delta$dataset[i], " EU borrowing AMCE: 16 base tasks ", fmt_pp(task_delta$`16_base_tasks`[i]),
+           "; all 24 tasks ", fmt_pp(task_delta$all_24_tasks[i]),
+           "; all-24 minus base-task estimate ", fmt_pp(task_delta$all_24_minus_base_16[i]), ".")
+  }, character(1)))
+}
+if (file.exists(file.path(sensitivity_dir, "02_mirror_choice_consistency.csv"))) {
+  mirror_summary <- read_csv(file.path(sensitivity_dir, "02_mirror_choice_consistency.csv"), show_col_types = FALSE) |>
+    filter(is.na(country))
+  report_findings <- c(report_findings, vapply(seq_len(nrow(mirror_summary)), function(i) {
+    paste0("- ", mirror_summary$dataset[i], " mirror pairs: same package selected in ",
+           sprintf("%.1f%%", 100 * mirror_summary$same_package_agreement[i]),
+           "; first-displayed package selected in ", sprintf("%.1f%%", 100 * mirror_summary$first_choice_base[i]),
+           " of base tasks and ", sprintf("%.1f%%", 100 * mirror_summary$first_choice_mirror[i]), " of reversed tasks.")
+  }, character(1)))
+}
+if (length(intersect(c("digital_twins", "synthetic_population"), selected_datasets)) &&
+    file.exists(file.path(sensitivity_dir, "02b_mirror_vs_matched_base_differences.csv"))) {
+  mirror_contrasts <- read_csv(file.path(sensitivity_dir, "02b_mirror_vs_matched_base_differences.csv"), show_col_types = FALSE) |>
+    filter(statistic == "amce", feature == "Financing", level == focal_level)
+  mirror_report_findings <- vapply(seq_len(nrow(mirror_contrasts)), function(i) {
+    paste0("- ", mirror_contrasts$dataset[i], " mirror-only versus matched original tasks: EU-borrowing AMCE difference (mirror minus original) = ",
+           fmt_pp(mirror_contrasts$estimate[i]), " (95% interval [", fmt_pp(mirror_contrasts$lower[i]), ", ",
+           fmt_pp(mirror_contrasts$upper[i]), "]; p = ", sprintf("%.3f", mirror_contrasts$p[i]), ").")
+  }, character(1))
+} else {
+  mirror_report_findings <- "Not run because no generated-choice dataset was selected."
+}
+if (file.exists(file.path(sensitivity_dir, "03_cluster_bootstrap_intervals.csv"))) {
+  boot_summary <- read_csv(file.path(sensitivity_dir, "03_cluster_bootstrap_intervals.csv"), show_col_types = FALSE)
+  report_findings <- c(report_findings, vapply(seq_len(nrow(boot_summary)), function(i) {
+    paste0("- ", boot_summary$dataset[i], " ", boot_summary$estimand[i], ": ", fmt_pp(boot_summary$estimate[i]),
+           "; respondent/profile bootstrap 95% interval [", fmt_pp(boot_summary$percentile_lower[i]), ", ",
+           fmt_pp(boot_summary$percentile_upper[i]), "]; ", boot_summary$failed_draws[i], " failed of ", boot_summary$requested_draws[i], " draws.")
+  }, character(1)))
+}
+if (file.exists(file.path(sensitivity_dir, "04_identical_human_tasks.csv"))) {
+  ident <- read_csv(file.path(sensitivity_dir, "04_identical_human_tasks.csv"), show_col_types = FALSE) |>
+    filter(level == focal_level)
+  i1 <- ident |> filter(specification == "exclude_identical_primary")
+  i2 <- ident |> filter(specification == "include_identical_sensitivity")
+  if (nrow(i1) && nrow(i2)) report_findings <- c(report_findings,
+    paste0("- Identical human tasks: including the 17 identical comparisons changed the EU borrowing AMCE by ",
+           fmt_pp(i2$estimate - i1$estimate), "."))
+}
+if (file.exists(file.path(sensitivity_dir, "03_human_leave_one_respondent_out.csv"))) {
+  loo_summary <- read_csv(file.path(sensitivity_dir, "03_human_leave_one_respondent_out.csv"), show_col_types = FALSE) |>
+    group_by(estimand) |>
+    summarise(max_change = max(abs_change, na.rm = TRUE), .groups = "drop")
+  report_findings <- c(report_findings, vapply(seq_len(nrow(loo_summary)), function(i)
+    paste0("- Human leave-one-respondent-out maximum absolute change for ", loo_summary$estimand[i], ": ", fmt_pp(loo_summary$max_change[i]), "."), character(1)))
+}
+if (file.exists(file.path(sensitivity_dir, "07_human_age_cutoff_sensitivity.csv"))) {
+  age_summary <- read_csv(file.path(sensitivity_dir, "07_human_age_cutoff_sensitivity.csv"), show_col_types = FALSE) |>
+    filter(level == focal_level)
+  report_findings <- c(report_findings, vapply(seq_len(nrow(age_summary)), function(i) {
+    paste0("- Age cutoff ", age_summary$age_cut[i], ": older-minus-young marginal-mean difference for EU borrowing = ",
+           fmt_pp(age_summary$estimate[i]), " (95% interval [", fmt_pp(age_summary$lower[i]), ", ", fmt_pp(age_summary$upper[i]), "]).")
+  }, character(1)))
+}
+if (file.exists(file.path(sensitivity_dir, "06c_human_h3_coding_sensitivity.csv"))) {
+  h3 <- read_csv(file.path(sensitivity_dir, "06c_human_h3_coding_sensitivity.csv"), show_col_types = FALSE)
+  report_findings <- c(report_findings, paste0("- H3 debt-by-burden interaction estimates ranged from ",
+    fmt_pp(min(h3$estimate, na.rm = TRUE)), " to ", fmt_pp(max(h3$estimate, na.rm = TRUE)), " across the three codings."))
+}
+if (file.exists(file.path(sensitivity_dir, "06d_human_h4_x2_sensitivity.csv"))) {
+  h4 <- read_csv(file.path(sensitivity_dir, "06d_human_h4_x2_sensitivity.csv"), show_col_types = FALSE)
+  report_findings <- c(report_findings, paste0("- H4 IT-DE gap estimate was ", fmt_pp(h4$estimate[h4$model == "country_gap_all_human"]),
+    " in all human respondents, ", fmt_pp(h4$estimate[h4$model == "country_gap_x2_answerers"]),
+    " among X2 answerers, and ", fmt_pp(h4$estimate[h4$model == "country_gap_adjusted_at_x2_0"]), " after X2 adjustment."))
+}
+report <- c(
+  "# FSS sensitivity analysis",
+  "",
+  paste0("Run date: ", format(Sys.Date(), "%Y-%m-%d")),
+  paste0("Datasets selected: ", paste(selected_datasets, collapse = ", ")),
+  paste0("Cluster bootstrap draws requested per dataset: ", bootstrap_reps, "; random seed: 20261127."),
+  "",
+  "## Specifications and limits",
+  "",
+  "Generated-task primary estimates use the 16 base tasks; the existing all-24-task specification is reported as a sensitivity check. Mirror consistency uses package attribute identities within each of the eight reversed-display pairs per profile. The mirror-only analysis estimates AMCEs and marginal means using the eight reversed-display tasks, and compares them with the same eight package pairs in their original display; this paired task-set comparison isolates display reversal.",
+  "",
+  "## Main sensitivity findings",
+  "",
+  report_findings,
+  "",
+  "## Mirror-only task sensitivity",
+  "",
+  "This estimates choices on the eight reversed-display tasks per generated profile and compares them with the same eight package pairs in their original display. This isolates display reversal while holding package identities constant. It is available for digital twins and synthetic profiles, not the human survey.",
+  "",
+  mirror_report_findings,
+  "",
+  "AMCE and marginal-mean estimates for all attributes and all three task specifications are in 02b_mirror_only_estimates.csv. Clustered mirror-minus-matched-original contrasts are in 02b_mirror_vs_matched_base_differences.csv.",
+  "",
+  "The human age-cutoff check is newly implemented at cutoffs 24, 29 and 34. The supplied notebook defines only age_cut = 29 and does not itself run alternative thresholds.",
+  "",
+  "Bootstrap draws resample complete respondent/profile clusters within country. For computation, each draw is fitted using cluster multiplicity weights applied to cluster-level X'X and X'y; this is algebraically equivalent to duplicating every row for each sampled cluster. Intervals describe sampling variation among the observed clusters and do not correct quota sampling or human/model task-design differences.",
+  "",
+  "The mirrored-task check covers only the eight mirrored pairs. Human and generated tasks differ. The three copied CSVs use the same financing category label, 'Tax surcharge top 5%'; task text should still be interpreted in its dataset-specific package context.",
+  "",
+  "Mirror-only estimates are model-choice behavior for digital twins and synthetic profiles, not additional human observations. Full AMCE and marginal-mean estimates are in 02b_mirror_only_estimates.csv; clustered mirror-minus-matched-base contrasts are in 02b_mirror_vs_matched_base_differences.csv.",
+  "",
+  "Attribute-combination support is tabulated. No cross-sample standardization is imposed because the task distributions differ and sparse cells can make any common target distribution unstable.",
+  "",
+  common_support_line,
+  "",
+  paste0("Support table rows written: ", support_n, "."),
+  "",
+  "Outputs are saved as numbered CSV files in this folder. Bootstrap draw-level estimates are included so intervals and failures can be inspected directly."
+)
+writeLines(report, file.path(sensitivity_dir, "README_sensitivity_report.md"))
+message("Sensitivity analyses saved under ", sensitivity_dir)
+} else {
+  message("Sensitivity sections skipped (run_sensitivity is FALSE).")
+}
+```
