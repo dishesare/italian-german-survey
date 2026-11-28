@@ -93,6 +93,45 @@ by_cell <- function(data, by, fun = mm_by, ...) {
     .id = "country"
   )
 }
+
+# p-value as text: empty if missing, "< 0.001" if tiny, else 3 decimals
+fmt_p <- function(p) case_when(is.na(p)  ~ "",
+                               p < 0.001 ~ "< 0.001",
+                               TRUE      ~ sprintf("%.3f", p))
+
+# recode for e0
+add_mods <- function(d) {
+  d |> mutate(
+    d1_num = as.integer(str_extract(as.character(D1), "^\\d+")),
+    d1_lr  = factor(case_when(d1_num <= 4 ~ "left", d1_num >= 6 ~ "right"),
+                    levels = c("left", "right")),
+    x2_num = as.integer(str_extract(as.character(X2), "^\\d+")),
+    d2_num = match(as.character(D2), c("Lowest third", "Middle third", "Highest third")),
+    d3_bin = factor(case_when(str_detect(D3, "comfortably")      ~ "comfortable",
+                              str_detect(D3, "Coping|difficult") ~ "not comfortable"),
+                    levels = c("comfortable", "not comfortable")),
+    d4_bin = factor(case_when(str_detect(D4, "^I do")                    ~ "self",
+                              !is.na(D4) & !str_detect(D4, "Don't know") ~ "other"),
+                    levels = c("other", "self")),
+    m1_bin = factor(case_when(str_detect(M1, "great deal|Quite a lot") ~ "affected",
+                              str_detect(M1, "A little|Not at all")    ~ "not affected"),
+                    levels = c("not affected", "affected")),
+    d6_econ = fct_relevel(D6, "No"),
+    d7_bin = factor(if_else(D7 %in% c("Man", "Woman"), as.character(D7), NA),
+                    levels = c("Man", "Woman")),
+    lang   = factor(if_else(UserLanguage == "EN", "EN", "native"), levels = c("native", "EN")),
+    a3_bin = factor(if_else(A3 %in% c("Yes", "No"), as.character(A3), NA), levels = c("Yes", "No")),
+    m3_hl  = factor(case_when(M3 %in% c("A very large burden", "A large burden") ~ "high",
+                              M3 %in% c("A small burden", "No burden at all")    ~ "low"),
+                    levels = c("low", "high")),
+    e2a_ok = factor(case_when(as.integer(E2a) == 1    ~ "understood",
+                              as.integer(E2a) %in% 2:3 ~ "not understood"),
+                    levels = c("not understood", "understood")),
+    e2b_ok = factor(case_when(as.integer(E2b) == 1    ~ "understood",
+                              as.integer(E2b) %in% 2:3 ~ "not understood"),
+                    levels = c("not understood", "understood"))
+  )
+}
 ```
 
 # Descriptives and design checks
@@ -276,6 +315,89 @@ ord
 chisq.test(ord$n)
 ```
 
+## Table S3: design checks (full sample)
+
+```{r}
+#| label: diag-calc
+f_cj <- chosen ~ target + form + cost + financing
+
+feat_labels <- list(
+  target    = "Who receives",
+  form      = "Form of relief",
+  cost      = "Total cost",
+  financing = "Financing"
+)
+
+main <- long |> filter(!identical_pair) |> add_mods()
+
+diag_freq <- freq |>
+  mutate(chisq_p = chisq.test(n)$p.value, .by = attribute) |>
+  mutate(feature = unname(unlist(feat_labels)[attribute]), .before = 1) |>
+  select(-attribute)
+
+tt <- t.test(resp_pos$n_chose_A / 8, mu = 0.5)
+ct <- chisq.test(ord$n)
+
+omni_by <- function(by) {
+  bind_rows(
+    cj_anova = omni_row(cj_anova(main, f_cj, by = reformulate(by))),
+    wald_cl  = omni_row(wald_cl(main, f_cj, by)),
+    .id = "test"
+  ) |>
+    rename(stat = F)
+}
+
+diag_tests <- bind_rows(
+  tibble(check = "position: share of A choices = 0.5", test = "t",
+         estimate = unname(tt$estimate), stat = unname(tt$statistic),
+         df = unname(tt$parameter), p = tt$p.value, n_resp = nrow(resp_pos)),
+  tibble(check = "row order: equal frequency of 6 orders", test = "chisq",
+         stat = unname(ct$statistic), df = unname(ct$parameter), p = ct$p.value,
+         n_resp = sum(ord$n)),
+  map(c(profile = "profile", task_block = "task_block", row_order = "attr_order_txt"), omni_by) |>
+    bind_rows(.id = "check") |>
+    mutate(check = paste("omnibus: attributes x", check), n_resp = n_distinct(main$ResponseId))
+)
+```
+
+
+```{r}
+#| label: tab-s3
+chk_labels <- c(
+  "position: share of A choices = 0.5"     = "Share of choices for Package A = 0.5",
+  "row order: equal frequency of 6 orders" = "Six attribute row orders equally frequent",
+  "omnibus: attributes x profile"          = "Package A vs B x attributes",
+  "omnibus: attributes x task_block"       = "Carryover: tasks 1--4 vs 5--8 x attributes",
+  "omnibus: attributes x row_order"        = "Attribute row order x attributes"
+)
+
+freq_rows <- diag_freq |>
+  summarise(stat = chisq.test(n)$statistic, df = length(n) - 1, p = first(chisq_p), .by = feature) |>
+  transmute(Check     = paste0("Level frequencies uniform: ", feature),
+            Statistic = sprintf("Chi-sq(%d) = %.2f", df, stat),
+            p, p_cl = NA_real_)
+
+p_cl <- diag_tests |> filter(test == "wald_cl") |> select(check, p_cl = p)
+
+test_rows <- diag_tests |>
+  filter(test != "wald_cl") |>
+  left_join(p_cl, by = "check") |>
+  transmute(Check     = unname(chk_labels[check]),
+            Statistic = case_when(test == "t"     ~ sprintf("t(%.0f) = %.2f", df, stat),
+                                  test == "chisq" ~ sprintf("Chi-sq(%.0f) = %.2f", df, stat),
+                                  TRUE            ~ sprintf("F(%.0f) = %.2f", df, stat)),
+            p, p_cl)
+
+tab_s3 <- bind_rows(freq_rows, test_rows) |>
+  mutate(p = fmt_p(p), `p (clustered)` = fmt_p(p_cl)) |>
+  select(-p_cl)
+
+tab_s3
+
+knitr::kable(tab_s3, format = "latex", booktabs = TRUE, align = "lrrr") |>
+  writeLines("output/tables/tab_design_checks.tex")
+```
+
 # Analysis of main effects
 
 ## Main specification
@@ -291,17 +413,7 @@ long |> select(target:financing) |> map(levels)
 #| label: main-data
 count(long, identical_pair)
 
-main  <- long |> filter(!identical_pair)
 young <- main |> filter(age_group == "young")
-
-f_cj <- chosen ~ target + form + cost + financing
-
-feat_labels <- list(
-  target    = "Who receives",
-  form      = "Form of relief",
-  cost      = "Total cost",
-  financing = "Financing"
-)
 
 nrow(main)
 n_distinct(main$ResponseId)
@@ -370,85 +482,156 @@ wald_cl(main, f_cj, "attr_order_txt")
 ```
 ```{r}
 #| label: diag-export
-diag_freq <- freq |>
-  mutate(chisq_p = chisq.test(n)$p.value, .by = attribute) |>
-  mutate(feature = unname(unlist(feat_labels)[attribute]), .before = 1) |>
-  select(-attribute)
-
-tt <- t.test(resp_pos$n_chose_A / 8, mu = 0.5)
-ct <- chisq.test(ord$n)
-
-omni_by <- function(by) {
-  bind_rows(
-    cj_anova = omni_row(cj_anova(main, f_cj, by = reformulate(by))),
-    wald_cl  = omni_row(wald_cl(main, f_cj, by)),
-    .id = "test"
-  ) |>
-    rename(stat = F)
-}
-
-diag_tests <- bind_rows(
-  tibble(check = "position: share of A choices = 0.5", test = "t",
-         estimate = unname(tt$estimate), stat = unname(tt$statistic),
-         df = unname(tt$parameter), p = tt$p.value, n_resp = nrow(resp_pos)),
-  tibble(check = "row order: equal frequency of 6 orders", test = "chisq",
-         stat = unname(ct$statistic), df = unname(ct$parameter), p = ct$p.value,
-         n_resp = sum(ord$n)),
-  map(c(profile = "profile", task_block = "task_block", row_order = "attr_order_txt"), omni_by) |>
-    bind_rows(.id = "check") |>
-    mutate(check = paste("omnibus: attributes x", check), n_resp = n_distinct(main$ResponseId))
-)
-
 diag_freq
 diag_tests
 write_csv(diag_freq,  "output/tables/diag_level_freq.csv")
 write_csv(diag_tests, "output/tables/diag_tests.csv")
 ```
 
+## Figure 1: AMCEs
 
-
-## Figures 1 and 2
-
-```{r}
-#| label: fig1-panels
-p_amce <- plot(amce_pooled) +
-  labs(title = "Pooled AMCEs", x = "Change in Pr(package chosen)") +
-  theme(legend.position = "none")
-
-p_mm <- plot(mm_country, group = "country", vline = 0.5) +
-  labs(title = "Marginal means by country", x = "Pr(package chosen)")
-
-p_diff <- plot(mm_diff_country, vline = 0) +
-  labs(title = "Difference IT - DE", x = "Difference in Pr(chosen)") +
-  theme(legend.position = "none")
-```
+### Young sample (main text)
 
 ```{r}
-#| label: fig-final
-#| fig-width: 6.3
-#| fig-height: 4.3
-no_y <- theme(axis.text.y = element_blank())
+#| label: fig1-young
+#| fig-width: 3.43
+#| fig-height: 3.9
+amce_young_pooled <- cj(young, f_cj, id = ~ ResponseId, feature_labels = feat_labels)
 
-fig1 <- p_amce
-
-fig2 <- p_mm | (p_diff + no_y)
+fig1 <- plot(amce_young_pooled) +
+  labs(x = "Change in Pr(package chosen)") +
+  theme(legend.position = "none",
+        text = element_text(size = 8))
 
 fig1
+```
+
+### Export of figure 1
+
+```{r}
+#| label: fig1-young-export
+dir.create("output/figures", showWarnings = FALSE)
+
+ggsave("output/figures/fig1_amce_young.pdf",       fig1, width = 87, height = 100, units = "mm")
+ggsave("output/figures/fig1_amce_young.png", fig1, width = 160, height = 110, units = "mm", dpi = 300)
+```
+
+### Full sample (SI, Fig S1)
+
+```{r}
+#| label: figS1-full
+#| fig-width: 6.3
+#| fig-height: 4.3
+figS1 <- plot(amce_pooled) +
+  labs(x = "Change in Pr(package chosen)") +
+  theme(legend.position = "none")
+
+figS1
+
+ggsave("output/figures/figS1_amce_full.pdf", figS1, width = 160, height = 110, units = "mm")
+```
+
+## Figure 2: MMs by country, young
+
+```{r}
+#| label: fig2-young
+#| fig-width: 7
+#| fig-height: 4.3
+mmdiff_country_young <- cj(young, f_cj, id = ~ ResponseId, feature_labels = feat_labels,
+                           estimate = "mm_differences", by = ~ country)
+
+p2a <- plot(mm_country_young, group = "country", vline = 0.5, legend_title = "Country") +
+  labs(x = "Pr(package chosen)") +
+  theme(legend.position = "bottom")
+
+p2b <- plot(mmdiff_country_young, vline = 0) +
+  labs(x = "Difference IT - DE in Pr(package chosen)") +
+  theme(legend.position = "none", axis.text.y = element_blank())
+
+fig2 <- (p2a | p2b) + plot_annotation(tag_levels = "A") &
+  theme(text = element_text(size = 8))
+
 fig2
 ```
 
-### Export
+```{r}
+#| label: fig2-young-export
+ggsave("output/figures/fig2_mm_country_young.pdf", fig2, width = 178, height = 110, units = "mm")
+ggsave("output/figures/fig2_mm_country_young.png", fig2, width = 178, height = 110, units = "mm", dpi = 300)
+```
+
+### Full sample (SI, Fig S2)
 
 ```{r}
-#| label: fig-export
-dir.create("output/figures", showWarnings = FALSE)
+#| label: figS2-full
+#| fig-width: 7
+#| fig-height: 4.3
+pS2a <- plot(mm_country, group = "country", vline = 0.5, legend_title = "Country") +
+  labs(x = "Pr(package chosen)") +
+  theme(legend.position = "bottom")
 
-ggsave("output/figures/fig1_amce_pooled.pdf", fig1, width = 120, height = 110, units = "mm")
-ggsave("output/figures/fig2_mm_country.pdf",  fig2, width = 160, height = 110, units = "mm")
+pS2b <- plot(mm_diff_country, vline = 0) +
+  labs(x = "Difference IT - DE in Pr(package chosen)") +
+  theme(legend.position = "none", axis.text.y = element_blank())
 
-ggsave("output/figures/fig1_amce_pooled.png", fig1, width = 120, height = 110, units = "mm", dpi = 300)
-ggsave("output/figures/fig2_mm_country.png",  fig2, width = 160, height = 110, units = "mm", dpi = 300)
+figS2 <- (pS2a | pS2b) + plot_annotation(tag_levels = "A") &
+  theme(text = element_text(size = 8))
+
+figS2
+
+ggsave("output/figures/figS2_mm_country_full.pdf", figS2, width = 178, height = 110, units = "mm")
 ```
+
+## Table S1: AMCEs, young (numbers behind Figure 1)
+
+```{r}
+#| label: tab-s1
+tab_s1 <- as_tibble(amce_young_pooled) |>
+  transmute(
+    Attribute   = as.character(feature),
+    Level       = level,
+    `AMCE (pp)` = if_else(is.na(lower), "(ref.)", sprintf("%+.1f", 100 * estimate)),
+    `95% CI`    = if_else(is.na(lower), "", sprintf("[%.1f, %.1f]", 100 * lower, 100 * upper)),
+    p           = case_when(is.na(p)  ~ "",
+                            p < 0.001 ~ "< 0.001",
+                            TRUE      ~ sprintf("%.3f", p))
+  ) |>
+  mutate(Attribute = if_else(Attribute == lag(Attribute, default = ""), "", Attribute))
+
+tab_s1
+
+knitr::kable(tab_s1, format = "latex", booktabs = TRUE, align = "llrrr") |>
+  writeLines("output/tables/tabS1_amce_young.tex")
+```
+
+## Table S2: MMs by country, young (numbers behind Figure 2)
+
+```{r}
+#| label: tab-s2
+mmdiff_country_young <- cj(young, f_cj, id = ~ ResponseId, feature_labels = feat_labels,
+                           estimate = "mm_differences", by = ~ country)
+
+mm_wide <- as_tibble(mm_country_young) |>
+  transmute(feature, level, BY, value = sprintf("%.2f", estimate)) |>
+  pivot_wider(names_from = BY, values_from = value)
+
+mm_diff <- as_tibble(mmdiff_country_young) |>
+  transmute(feature, level,
+            diff = sprintf("%+.1f [%.1f, %.1f]", 100 * estimate, 100 * lower, 100 * upper),
+            p    = fmt_p(p))
+
+tab_s2 <- left_join(mm_wide, mm_diff, by = c("feature", "level")) |>
+  transmute(Attribute = as.character(feature), Level = level,
+            `MM, Germany` = DE, `MM, Italy` = IT, `IT - DE (pp)` = diff, p) |>
+  mutate(Attribute = if_else(Attribute == lag(Attribute, default = ""), "", Attribute))
+
+tab_s2
+
+knitr::kable(tab_s2, format = "latex", booktabs = TRUE, align = "llrrrr") |>
+  writeLines("output/tables/tab_mm_country_young.tex")
+```
+
+## Export of Main results
 
 ```{r}
 #| label: main-export
@@ -952,46 +1135,6 @@ e0_cells <- map(mods, \(m) count(resp, country, age_group, level = as.character(
 print(e0_cells, n = Inf)
 ```
 
-### Recode moderators
-
-```{r}
-#| label: e0-recode
-add_mods <- function(d) {
-  d |> mutate(
-    d1_num = as.integer(str_extract(as.character(D1), "^\\d+")),
-    d1_lr  = factor(case_when(d1_num <= 4 ~ "left", d1_num >= 6 ~ "right"),
-                    levels = c("left", "right")),
-    x2_num = as.integer(str_extract(as.character(X2), "^\\d+")),
-    d2_num = match(as.character(D2), c("Lowest third", "Middle third", "Highest third")),
-    d3_bin = factor(case_when(str_detect(D3, "comfortably")      ~ "comfortable",
-                              str_detect(D3, "Coping|difficult") ~ "not comfortable"),
-                    levels = c("comfortable", "not comfortable")),
-    d4_bin = factor(case_when(str_detect(D4, "^I do")                    ~ "self",
-                              !is.na(D4) & !str_detect(D4, "Don't know") ~ "other"),
-                    levels = c("other", "self")),
-    m1_bin = factor(case_when(str_detect(M1, "great deal|Quite a lot") ~ "affected",
-                              str_detect(M1, "A little|Not at all")    ~ "not affected"),
-                    levels = c("not affected", "affected")),
-    d6_econ = fct_relevel(D6, "No"),
-    d7_bin = factor(if_else(D7 %in% c("Man", "Woman"), as.character(D7), NA),
-                    levels = c("Man", "Woman")),
-    lang   = factor(if_else(UserLanguage == "EN", "EN", "native"), levels = c("native", "EN")),
-    a3_bin = factor(if_else(A3 %in% c("Yes", "No"), as.character(A3), NA), levels = c("Yes", "No")),
-    m3_hl  = factor(case_when(M3 %in% c("A very large burden", "A large burden") ~ "high",
-                              M3 %in% c("A small burden", "No burden at all")    ~ "low"),
-                    levels = c("low", "high")),
-    e2a_ok = factor(case_when(as.integer(E2a) == 1    ~ "understood",
-                              as.integer(E2a) %in% 2:3 ~ "not understood"),
-                    levels = c("not understood", "understood")),
-    e2b_ok = factor(case_when(as.integer(E2b) == 1    ~ "understood",
-                              as.integer(E2b) %in% 2:3 ~ "not understood"),
-                    levels = c("not understood", "understood"))
-  )
-}
-
-main  <- add_mods(main)
-young <- add_mods(young)
-```
 
 ### Omnibus screen
 
@@ -1556,3 +1699,42 @@ anti_join(distinct(master, source), src_desc, by = "source")
 nrow(master_slim)
 file.size(c("output/master_results.csv", "output/master_results_slim.csv")) / 1e3
 ```
+
+# Figure 3: financing MM differences
+
+```{r}
+#| label: fig3-data
+master_csv <- read_csv("output/master_results.csv", show_col_types = FALSE)
+
+fin_levels <- c("New national debt", "Joint EU borrowing",
+                "Smaller pension increase", "Tax surcharge top 5%")
+
+fig3_data <- bind_rows(
+  master_csv |>
+    filter(source == "h1_age_mmdiff", country == "pooled") |>
+    mutate(panel = "Older - young (full sample)"),
+  master_csv |>
+    filter(source == "h2_contrast", sample == "young", statistic == "mm_difference") |>
+    mutate(panel = "Italy - Germany"),
+  master_csv |>
+    filter(source == "h3_mm", sample == "young", country == "pooled",
+           coding == "a", statistic == "mm_difference") |>
+    mutate(panel = "High - low burden"),
+  master_csv |>
+    filter(source == "e1_ideology_mm", sample == "young", country == "pooled",
+           statistic == "mm_difference", attribute == "Financing") |>
+    mutate(panel = "Right - left"),
+  master_csv |>
+    filter(source == "e8_comprehension_mm", sample == "young", country == "pooled",
+           moderator == "e2a_ok", statistic == "mm_difference", attribute == "Financing") |>
+    mutate(panel = "Understood - not understood")
+) |>
+  filter(level %in% fin_levels) |>
+  transmute(panel = factor(panel, levels = unique(panel)),
+            level = factor(level, levels = fin_levels),
+            estimate, lower, upper)
+
+fig3_data
+```
+
+
