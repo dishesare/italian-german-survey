@@ -480,6 +480,8 @@ wald_cl(main, f_cj, "profile")
 wald_cl(main, f_cj, "task_block")
 wald_cl(main, f_cj, "attr_order_txt")
 ```
+
+
 ```{r}
 #| label: diag-export
 diag_freq
@@ -537,6 +539,9 @@ ggsave("output/figures/figS1_amce_full.pdf", figS1, width = 160, height = 110, u
 #| label: fig2-young
 #| fig-width: 7
 #| fig-height: 4.3
+mm_country_young <- cj(young, f_cj, id = ~ ResponseId, feature_labels = feat_labels,
+                       estimate = "mm", by = ~ country, h0 = 0.5)
+
 mmdiff_country_young <- cj(young, f_cj, id = ~ ResponseId, feature_labels = feat_labels,
                            estimate = "mm_differences", by = ~ country)
 
@@ -608,9 +613,6 @@ knitr::kable(tab_s1, format = "latex", booktabs = TRUE, align = "llrrr") |>
 
 ```{r}
 #| label: tab-s2
-mmdiff_country_young <- cj(young, f_cj, id = ~ ResponseId, feature_labels = feat_labels,
-                           estimate = "mm_differences", by = ~ country)
-
 mm_wide <- as_tibble(mm_country_young) |>
   transmute(feature, level, BY, value = sprintf("%.2f", estimate)) |>
   pivot_wider(names_from = BY, values_from = value)
@@ -1704,37 +1706,248 @@ file.size(c("output/master_results.csv", "output/master_results_slim.csv")) / 1e
 
 ```{r}
 #| label: fig3-data
-master_csv <- read_csv("output/master_results.csv", show_col_types = FALSE)
+master_csv <- read_csv("output/master_results.csv", show_col_types = FALSE, guess_max = Inf)
 
-fin_levels <- c("New national debt", "Joint EU borrowing",
-                "Smaller pension increase", "Tax surcharge top 5%")
+attr_order <- c("Who receives", "Form", "Total cost", "Financing")
+all_levels <- c(levels(main$target), levels(main$form), levels(main$cost), levels(main$financing))
+
+level_key <- master_csv |>
+  filter(source == "e8_comprehension_mm", sample == "young", country == "pooled",
+         moderator == "e2a_ok", statistic == "mm_difference") |>
+  distinct(attribute, level)
+
+new_diff <- function(data, by) {
+  mm_by(data, by, keep = all_levels) |>
+    filter(statistic == "mm_difference") |>
+    select(level, estimate, lower, upper, p)
+}
 
 fig3_data <- bind_rows(
-  master_csv |>
-    filter(source == "h1_age_mmdiff", country == "pooled") |>
-    mutate(panel = "Older - young (full sample)"),
-  master_csv |>
-    filter(source == "h2_contrast", sample == "young", statistic == "mm_difference") |>
-    mutate(panel = "Italy - Germany"),
-  master_csv |>
-    filter(source == "h3_mm", sample == "young", country == "pooled",
-           coding == "a", statistic == "mm_difference") |>
-    mutate(panel = "High - low burden"),
-  master_csv |>
-    filter(source == "e1_ideology_mm", sample == "young", country == "pooled",
-           statistic == "mm_difference", attribute == "Financing") |>
-    mutate(panel = "Right - left"),
-  master_csv |>
+  "Older - young (full sample)" = master_csv |>
+    filter(source == "e7_age_mm", country == "pooled", statistic == "mm_difference"),
+  "High - low burden"           = new_diff(h3_young, "m3_hl"),
+  "Right - left"                = new_diff(filter(young, !is.na(d1_lr)), "d1_lr"),
+  "Understood - not understood" = master_csv |>
     filter(source == "e8_comprehension_mm", sample == "young", country == "pooled",
-           moderator == "e2a_ok", statistic == "mm_difference", attribute == "Financing") |>
-    mutate(panel = "Understood - not understood")
+           moderator == "e2a_ok", statistic == "mm_difference"),
+  .id = "panel"
 ) |>
-  filter(level %in% fin_levels) |>
-  transmute(panel = factor(panel, levels = unique(panel)),
-            level = factor(level, levels = fin_levels),
-            estimate, lower, upper)
+  select(panel, level, estimate, lower, upper, p) |>
+  left_join(level_key, by = "level") |>
+  mutate(panel     = factor(panel, levels = unique(panel)),
+         attribute = factor(attribute, levels = attr_order,
+                            labels = c("Who receives", "Form of relief", "Total cost", "Financing")),
+         level     = factor(level, levels = all_levels))
 
-fig3_data
+count(fig3_data, panel)
+filter(fig3_data, is.na(attribute))
 ```
 
+```{r}
+#| label: fig3-plot
+#| fig-width: 7
+#| fig-height: 4.5
+fig3 <- fig3_data |>
+  mutate(panel = fct_relabel(panel, ~ paste0(LETTERS[seq_along(.x)], ". ", .x))) |>
+  ggplot(aes(x = estimate, y = level)) +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_pointrange(aes(xmin = lower, xmax = upper), size = 0.2) +
+  facet_grid(attribute ~ panel, scales = "free_y", space = "free_y",
+             labeller = label_wrap_gen(width = 18)) +
+  labs(x = "Difference in Pr(package chosen)", y = NULL) +
+  theme_bw(base_size = 8) +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0))
+
+fig3
+
+ggsave("output/figures/fig3_mm_diff.pdf", fig3, width = 178, height = 115, units = "mm")
+ggsave("output/figures/fig3_mm_diff.png", fig3, width = 178, height = 115, units = "mm", dpi = 300)
+```
+
+## Table: numbers behind Figure 3
+
+```{r}
+#| label: tab-fig3
+tab_fig3 <- fig3_data |>
+  arrange(panel, attribute, level) |>
+  transmute(Contrast          = paste0(LETTERS[as.integer(panel)], ". ", panel),
+            Attribute         = as.character(attribute),
+            Level             = as.character(level),
+            `Difference (pp)` = sprintf("%+.1f", 100 * estimate),
+            `95% CI`          = sprintf("[%.1f, %.1f]", 100 * lower, 100 * upper),
+            p                 = fmt_p(p)) |>
+  mutate(Contrast = if_else(Contrast == lag(Contrast, default = ""), "", Contrast))
+
+knitr::kable(tab_fig3, format = "latex", booktabs = TRUE, align = "lllrrr") |>
+  writeLines("output/tables/tab_mm_diff.tex")
+```
+
+## Table: numbers cited in the main text
+
+```{r}
+#| label: tab-cited
+cite_row <- function(quantity, src, ..., type = "pp") {
+  r <- master_csv |> filter(source == src, ...)
+  stopifnot(nrow(r) == 1)
+  tibble(
+    Quantity             = quantity,
+    Estimate             = switch(type,
+                                  pp = sprintf("%+.1f", 100 * r$estimate),
+                                  mm = sprintf("%.2f", r$estimate),
+                                  F  = sprintf("F(%.0f) = %.2f", r$df, r$F)),
+    `95% CI`             = switch(type,
+                                  pp = sprintf("[%.1f, %.1f]", 100 * r$lower, 100 * r$upper),
+                                  mm = sprintf("[%.2f, %.2f]", r$lower, r$upper),
+                                  F  = ""),
+    p                    = fmt_p(r$p),
+    `Dataset S1 block`   = src
+  )
+}
+
+tab_cited <- bind_rows(
+  # Main patterns
+  cite_row("Tax surcharge vs joint EU borrowing (AMCE)", "h1_amce",
+           sample == "young", baseline == "EU", country == "pooled", level == "Tax surcharge top 5%"),
+    cite_row("Smaller pension increase vs joint EU borrowing, pooled (AMCE)", "h1_amce",
+           sample == "young", baseline == "EU", country == "pooled", level == "Smaller pension increase"),
+  # Pension restraint by country and age
+  cite_row("Smaller pension increase vs new national debt, Italy (AMCE)", "h1_amce",
+           sample == "young", baseline == "national", country == "IT", level == "Smaller pension increase"),
+  cite_row("Smaller pension increase vs new national debt, Germany (AMCE)", "h1_amce",
+           sample == "young", baseline == "national", country == "DE", level == "Smaller pension increase"),
+  cite_row("Smaller pension increase vs joint EU borrowing, Italy (AMCE)", "h1_amce",
+           sample == "young", baseline == "EU", country == "IT", level == "Smaller pension increase"),
+  cite_row("Smaller pension increase vs joint EU borrowing, Germany (AMCE)", "h1_amce",
+           sample == "young", baseline == "EU", country == "DE", level == "Smaller pension increase"),
+  cite_row("Older - young, smaller pension increase, Italy (MM difference, all ages)", "h1_age_mmdiff",
+           country == "IT", level == "Smaller pension increase"),
+  cite_row("Older - young, smaller pension increase, Germany (MM difference, all ages)", "h1_age_mmdiff",
+           country == "DE", level == "Smaller pension increase"),
+  # Country
+  cite_row("Country x financing, omnibus F-test", "h2_omnibus",
+           sample == "young", test == "cj_anova_fin", type = "F"),
+  cite_row("Country x financing, respondent-clustered Wald test", "h2_omnibus",
+           sample == "young", test == "wald_cl_fin", type = "F"),
+  cite_row("Italy - Germany, joint EU borrowing vs new national debt (AMCE difference)", "h2_contrast",
+           sample == "young", statistic == "amce_difference", level == "Joint EU borrowing"),
+  # EU attitudes (H4)
+  cite_row("Italy - Germany gap, EU vs national borrowing: all respondents", "h4b_gap",
+           sample == "young", model == "h2_sample"),
+  cite_row("Same gap: EU-question answerers", "h4b_gap",
+           sample == "young", model == "x2_sample"),
+  cite_row("Same gap: answerers, financing effects varying with EU support (0-10)", "h4b_gap",
+           sample == "young", model == "x2_adjusted"),
+  cite_row("Change in EU-borrowing effect per point of EU support, pooled", "h4a_slopes",
+           sample == "young", country == "pooled"),
+  cite_row("Change in EU-borrowing effect per point of EU support, Italy", "h4a_slopes",
+           sample == "young", country == "IT"),
+  cite_row("Change in EU-borrowing effect per point of EU support, Germany", "h4a_slopes",
+           sample == "young", country == "DE"),
+  # Perceived burden (H3)
+  cite_row("Debt penalty, high perceived burden", "h3_penalty_by_group",
+           sample == "young", coding == "a", country == "pooled", group == "high"),
+  cite_row("Debt penalty, low perceived burden", "h3_penalty_by_group",
+           sample == "young", coding == "a", country == "pooled", group == "low"),
+  cite_row("Debt x burden interaction, coding a (high vs low)", "h3_agg",
+           sample == "young", coding == "a", country == "pooled"),
+  cite_row("Debt x burden interaction, coding b (very large vs other)", "h3_agg",
+           sample == "young", coding == "b", country == "pooled"),
+  cite_row("Debt x burden interaction, coding c (per step of 4-point scale)", "h3_agg",
+           sample == "young", coding == "c", country == "pooled"),
+  # Other moderators and comprehension
+  cite_row("Targeting x income tercile, per tercile", "e3_income_linear",
+           sample == "young", country == "pooled"),
+  cite_row("Pays own energy bills - other, energy bill discount (MM difference)", "e3_self_interest_mm",
+           sample == "young", country == "pooled", moderator == "d4_bin",
+           statistic == "mm_difference", level == "Energy bill discount"),
+  cite_row("MM new national debt, understood targeting check", "e8_comprehension_mm",
+           sample == "young", country == "pooled", moderator == "e2a_ok", statistic == "mm",
+           BY == "understood", level == "New national debt", type = "mm"),
+  cite_row("MM tax surcharge, understood targeting check", "e8_comprehension_mm",
+           sample == "young", country == "pooled", moderator == "e2a_ok", statistic == "mm",
+           BY == "understood", level == "Tax surcharge top 5%", type = "mm"),
+  cite_row("MM new national debt, misread targeting check", "e8_comprehension_mm",
+           sample == "young", country == "pooled", moderator == "e2a_ok", statistic == "mm",
+           BY == "not understood", level == "New national debt", type = "mm"),
+  cite_row("MM tax surcharge, misread targeting check", "e8_comprehension_mm",
+           sample == "young", country == "pooled", moderator == "e2a_ok", statistic == "mm",
+           BY == "not understood", level == "Tax surcharge top 5%", type = "mm")
+)
+
+tab_cited
+
+tex <- knitr::kable(tab_cited, format = "latex", booktabs = TRUE, align = "lrrrl")
+tex <- sub("{lrrrl}", "{L{7.2cm}rrrl}", tex, fixed = TRUE)
+writeLines(tex, "output/tables/tab_cited.tex")
+```
+
+## Table: moderator screen, young
+
+```{r}
+#| label: tab-screen
+mod_labels <- master_csv |>
+  filter(source == "e0_codings", !is.na(label)) |>
+  select(moderator, mod_label = label)
+
+screen_young <- master_csv |>
+  filter(source == "e0_screen", sample == "young") |>
+  rename(F_stat = F)
+
+tab_screen <- screen_young |>
+  filter(test == "cj_anova") |>
+  left_join(screen_young |> filter(test == "wald_cl") |> select(moderator, cell, p_cl = p),
+            by = c("moderator", "cell")) |>
+  left_join(mod_labels, by = "moderator") |>
+  mutate(moderator = factor(moderator, levels = mod_labels$moderator),
+         cell      = factor(cell, levels = c("pooled", "DE", "IT"))) |>
+  arrange(moderator, cell) |>
+  transmute(Moderator         = mod_label,
+            Sample            = as.character(fct_recode(cell, Pooled = "pooled", Germany = "DE", Italy = "IT")),
+            n                 = n_resp,
+            `Smallest group`  = min_group,
+            Statistic         = sprintf("F(%.0f) = %.2f", df, F_stat),
+            p                 = fmt_p(p),
+            `p (Holm)`        = fmt_p(p_holm),
+            `p (clustered)`   = fmt_p(p_cl)) |>
+  mutate(Moderator = if_else(Moderator == lag(Moderator, default = ""), "", Moderator))
+
+tab_screen
+
+knitr::kable(tab_screen, format = "latex", booktabs = TRUE, align = "llrrrrrr") |>
+  writeLines("output/tables/tab_screen_young.tex")
+```
+
+## Table: moderator codings, young
+
+```{r}
+#| label: tab-codings
+codings <- master_csv |>
+  filter(source == "e0_codings", !is.na(label)) |>
+  select(moderator, mod_label = label, rule, difference)
+
+groups_young <- master_csv |>
+  filter(source == "e0_groups", age_group == "young") |>
+  select(moderator, country, group, n) |>
+  left_join(select(codings, moderator, difference), by = "moderator") |>
+  mutate(group = case_when(is.na(group)                   ~ "missing",
+                           str_starts(difference, "per") ~ "answered",
+                           TRUE                          ~ group)) |>
+  summarise(n = sum(n), .by = c(moderator, country, group)) |>
+  arrange(moderator, country, group == "missing") |>
+  summarise(cell = paste(group, n, collapse = "; "), .by = c(moderator, country)) |>
+  pivot_wider(names_from = country, values_from = cell)
+
+tab_codings <- codings |>
+  left_join(groups_young, by = "moderator") |>
+  transmute(Moderator         = mod_label,
+            Coding            = rule,
+            `Groups, Germany` = DE,
+            `Groups, Italy`   = IT)
+
+tab_codings
+
+tex <- knitr::kable(tab_codings, format = "latex", booktabs = TRUE, align = "llll")
+tex <- sub("{llll}", "{L{3.2cm}L{6.2cm}L{3.2cm}L{3.2cm}}", tex, fixed = TRUE)
+writeLines(tex, "output/tables/tab_codings.tex")
+```
 
