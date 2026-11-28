@@ -1,0 +1,462 @@
+---
+title: "01 – Import and clean"
+format: html
+editor: source
+---
+
+Reads the Qualtrics CSV exports (values + labels), matches them on `ResponseId`,
+builds a codebook, cleans the data and saves it to `data/clean/`.
+Variable definitions: see `survey_codebook_compact.md`.
+
+## Packages
+
+```{r}
+#| label: packages
+library(qualtRics)
+library(tidyverse)
+```
+
+## Read raw exports
+
+The newest CSV in each folder is used automatically, so a re-export only needs to be
+dropped into `data/raw/` (values) and `data/raw/labels/` (labels). The printed file
+names contain the Qualtrics export timestamp.
+
+```{r}
+#| label: read-raw
+files_values <- list.files("data/raw", pattern = "\\.csv$", full.names = TRUE)
+files_labels <- list.files("data/raw/labels", pattern = "\\.csv$", full.names = TRUE)
+
+path_values <- files_values[which.max(file.mtime(files_values))]
+path_labels <- files_labels[which.max(file.mtime(files_labels))]
+
+path_values
+path_labels
+
+raw_values <- read_survey(path_values)
+raw_labels <- read_survey(path_labels)
+
+dim(raw_values)
+dim(raw_labels)
+```
+
+## Checks on raw data
+
+Both exports must contain the same respondents and the same columns, and IDs must be unique.
+
+```{r}
+#| label: check-raw
+n_distinct(raw_values$ResponseId) == nrow(raw_values)
+stopifnot(setequal(raw_values$ResponseId, raw_labels$ResponseId))
+identical(names(raw_values), names(raw_labels))
+
+table(raw_labels$Status)
+table(raw_labels$Finished)
+```
+
+## Re-check eligibility
+
+Exclusion rules:
+
+1. Survey previews (test runs) are dropped.
+2. Respondents who did not answer all 8 conjoint tasks are dropped.
+3. Respondents with `eligible != 1` are dropped: declined consent, no German or Italian
+   citizenship, or screened out by the age limit that applied before the survey was opened
+   to older participants. These never saw the conjoint.
+
+```{r}
+#| label: eligibility-rebuild
+screen <- raw_labels |>
+  select(ResponseId, Status, DistributionChannel, Progress, StartDate) |>
+  left_join(
+    raw_values |> select(ResponseId, C1a, C2, starts_with("C3_"), C4, age, eligible, country,
+                         num_range("A1_", 1:8)),                                   
+    by = "ResponseId"
+  ) |>
+  mutate(
+    is_real    = Status == "IP Address" & !DistributionChannel %in% c("preview", "test"),
+    consent_ok = C1a %in% 1,
+    age_num    = parse_number(as.character(C2)),
+    age_ok_rb  = !is.na(age_num) & age_num >= 18,
+    cit_de     = C3_1 %in% 1,
+    cit_it     = C3_2 %in% 1,
+    country_rb = case_when(
+      cit_de & !cit_it            ~ "DE",
+      cit_it & !cit_de            ~ "IT",
+      cit_de & cit_it & C4 %in% 1 ~ "DE",
+      cit_de & cit_it & C4 %in% 2 ~ "IT",
+      .default = NA_character_
+    ),
+    eligible_rb  = consent_ok & age_ok_rb & !is.na(country_rb),
+    saw_conjoint = eligible %in% 1,
+    n_tasks      = rowSums(across(num_range("A1_", 1:8), \(x) x %in% 1:2))   
+  )
+```
+
+```{r}
+#| label: eligibility-check
+# 1. Rebuilt vs Qualtrics, real responses only
+screen |> filter(is_real) |> count(eligible_rb, saw_conjoint)
+
+# 2. Nobody may see the conjoint without passing the rebuilt screen
+stopifnot(!any(screen$saw_conjoint & !screen$eligible_rb))
+
+# 3. Passed the rebuilt screen but never saw the conjoint: should all be
+#    early, older respondents (the old age limit)
+screen |>
+  filter(is_real, eligible_rb, !saw_conjoint) |>
+  summarise(n = n(), min_age = min(age_num), max_age = max(age_num),
+            first = min(StartDate), last = max(StartDate))
+
+# 4. Typed age vs embedded age (should be 0 rows)
+screen |> filter(age_num != as.numeric(age))
+
+# 5. The open gap: both citizenships, resident elsewhere
+screen |> filter(is_real, cit_de, cit_it, C4 %in% 3) |> nrow()
+
+# 6. Rebuilt country must match Qualtrics for everyone who saw the conjoint
+screen |> filter(saw_conjoint) |> count(country, country_rb)
+```
+
+Exclusions (each respondent counted once, at the first rule failed, in survey order):
+
+- **preview/test**: Qualtrics previews and test runs
+- **no consent**: C1a ≠ 1, incl. leaving on the consent page
+- **under 18 / no valid age**: C2 < 18 or unreadable
+- **not DE/IT**: no German/Italian citizenship (C3/C4 rule)
+- **old age limit**: passes the rules, but screened out before the age limit was lifted (15–18 Nov)
+- **incomplete**: fewer than 8 conjoint tasks answered
+- **kept**: analysis sample
+
+Country "unknown" = left before country was assigned.
+
+```{r}
+#| label: sample-flow
+screen <- screen |>
+  mutate(excl = case_when(
+    !is_real          ~ "1 preview/test",
+    !consent_ok       ~ "2 no consent (declined or left)",
+    !age_ok_rb        ~ "3 under 18 / no valid age",
+    is.na(country_rb) ~ "4 not DE/IT",
+    !saw_conjoint     ~ "5 old age limit",
+    n_tasks < 8       ~ "6 incomplete",   # changed 27 Nov 2026, was: Progress < 99
+    .default          = "kept"
+  ))
+
+sample_flow <- screen |>
+  mutate(country = coalesce(country_rb, "unknown")) |>
+  count(excl, country) |>
+  pivot_wider(names_from = country, values_from = n, values_fill = 0)
+sample_flow
+
+keep_ids <- screen |> filter(excl == "kept") |> pull(ResponseId)
+
+dat_values <- raw_values |> filter(ResponseId %in% keep_ids)
+dat_labels <- raw_labels |> filter(ResponseId %in% keep_ids)
+```
+
+
+```{r}
+#| label: seen-unanswered
+dat_values <- dat_values |>
+  mutate(across(where(is.numeric), \(x) na_if(x, -99)))
+```
+
+```{r}
+#| label: saw-conjoint-by-excl
+screen |>
+  filter(is_real) |>
+  count(excl, eligible_rb, saw_conjoint)
+```
+
+
+## Flags for robustness check exclusions
+
+### attention & comprehension checks
+
+```{r}
+#| label: flags-checks
+dat_values <- dat_values |>
+  mutate(
+    fail_attention   = E1 != 2,
+    fail_comp_target = E2a != 1,
+    fail_comp_eu     = E2b != 1
+  )
+
+dat_values |> count(fail_attention, fail_comp_target, fail_comp_eu)
+dat_values |> count(E2a)
+```
+
+### speeders
+
+```{r}
+#| label: flags-speeders
+dat_values <- dat_values |>
+  mutate(fail_speed = `Duration (in seconds)` < median(`Duration (in seconds)`) / 3)
+
+median(dat_values$`Duration (in seconds)`) / 60
+dat_values |> count(fail_speed)
+```
+
+# only A/only B
+
+```{r}
+#| label: flags-straight
+dat_values <- dat_values |>
+  mutate(
+    n_chose_A     = rowSums(across(num_range("A1_", 1:8)) == 1),
+    fail_straight = n_chose_A %in% c(0, 8)
+  )
+
+dat_values |> count(n_chose_A)
+```
+
+### changes in NA?
+
+```{r}
+#| label: missing-by-date
+dat_values |>
+  mutate(day = as.Date(StartDate)) |>
+  group_by(day) |>
+  summarise(
+    n = n(),
+    across(c(A3, M3, X2, E2a, E2b, D5, D6, D7, D4, D2, D3, M1, M2, D1, E3),
+           \(x) round(mean(is.na(x)) * 100))
+  )
+```
+
+### Any questions added later on?
+
+```{r}
+#| label: codes-by-date
+dat_values |>
+  mutate(day = as.Date(StartDate)) |>
+  select(day, A3, M3, X2, E2a, E2b, D5, D6, D7, D4, D2, D3, M1, M2, D1, E3) |>
+  pivot_longer(-day, names_to = "item", values_to = "code") |>
+  filter(!is.na(code)) |>
+  group_by(item, code) |>
+  summarise(first_day = min(day), n = n(), .groups = "drop") |>
+  filter(first_day > min(first_day))
+```
+
+## Codebook
+
+```{r}
+#| label: colmap
+colmap <- extract_colmap(raw_labels)
+```
+```{r}
+#| label: value-labels
+choice_vars <- names(dat_values)[
+  map_lgl(dat_values, is.numeric) & map_lgl(dat_labels, is.character)
+]
+choice_vars
+
+values_long <- dat_values |>
+  select(ResponseId, all_of(choice_vars)) |>
+  pivot_longer(-ResponseId, names_to = "variable", values_to = "code")
+
+labels_long <- dat_labels |>
+  select(ResponseId, all_of(choice_vars)) |>
+  pivot_longer(-ResponseId, names_to = "variable", values_to = "label")
+
+value_labels <- values_long |>
+  inner_join(labels_long, by = c("ResponseId", "variable")) |>
+  filter(!is.na(code)) |>
+  distinct(variable, code, label) |>
+  arrange(variable, code)
+
+# Check: each code must map to exactly one label (should be 0 rows)
+value_labels |> count(variable, code) |> filter(n > 1)
+```
+```{r}
+#| label: codebook
+codebook <- value_labels |>
+  group_by(variable) |>
+  summarise(codes = paste(code, label, sep = " = ", collapse = "; ")) |>
+  left_join(select(colmap, qname, description),
+            by = c("variable" = "qname")) |>
+  arrange(match(variable, choice_vars)) |>
+  relocate(description, .after = variable)
+
+codebook
+
+write_csv(codebook, "data/clean/codebook.csv")
+```
+
+## Recode moderator answers
+
+```{r}
+#| label: decode-factors
+to_factor <- function(x, var) {
+  lab <- value_labels |> filter(variable == var)
+  factor(x, levels = lab$code, labels = lab$label)
+}
+
+dat_values <- dat_values |>
+  mutate(across(c(C1b, E1, A3, M3, X2, E2a, E2b, D5, D6, D7, D4, D2, D3, M1, M2, D1, E3),
+                \(x) to_factor(x, cur_column())))
+
+# check whether it worked
+dat_values |> count(X2)
+```
+
+## Make age a number
+
+```{r}
+#| label: age-numeric
+dat_values <- dat_values |> mutate(age = as.numeric(age))
+
+dat_values |> count(country)
+summary(dat_values$age)
+```
+
+## Reshape to long format for the main questions
+
+```{r}
+#| label: long-attributes
+long <- dat_values |>
+  select(ResponseId, matches("^t\\d[AB]_[wfcp]$")) |>
+  pivot_longer(-ResponseId,
+               names_to = c("task", "profile", ".value"),
+               names_pattern = "t(\\d)([AB])_([wfcp])")
+
+long |> count(ResponseId) |> count(n)
+```
+
+```{r}
+#| label: long-choices
+choices <- dat_values |>
+  select(ResponseId, num_range("A1_", 1:8)) |>
+  pivot_longer(-ResponseId, names_to = "task", names_prefix = "A1_", values_to = "choice")
+
+long <- long |>
+  left_join(choices, by = c("ResponseId", "task")) |>
+  mutate(chosen = as.integer((profile == "A" & choice == 1) | (profile == "B" & choice == 2)))
+
+long |> count(ResponseId, task, wt = chosen) |> count(n)
+```
+
+### flag the identical pairs
+
+```{r}
+#| label: long-identical
+long <- long |>
+  group_by(ResponseId, task) |>
+  mutate(identical_pair = n_distinct(w, f, c, p) == 1) |>
+  ungroup()
+
+long |> count(identical_pair)
+```
+
+### add all attributes
+
+```{r}
+#| label: long-respondent
+dat_anon <- dat_values |>
+  select(-any_of(c("IPAddress", "LocationLatitude", "LocationLongitude",
+                   "RecipientLastName", "RecipientFirstName", "RecipientEmail",
+                   "ExternalReference")),
+         -ends_with("_TEXT")) |>
+  rename(duration_s = `Duration (in seconds)`)
+
+resp <- dat_anon |> select(-matches("^t\\d[AB]_"), -num_range("A1_", 1:8), -starts_with("FL_"))
+
+long <- long |> left_join(resp, by = "ResponseId")
+
+setdiff(names(dat_values), names(dat_anon))
+dim(long)
+```
+```{r}
+#| label: assertions
+# 1. 16 rows per respondent (8 tasks x 2 profiles)
+stopifnot(all(count(long, ResponseId)$n == 16))
+
+# 2. Exactly one chosen profile per task
+stopifnot(all(count(long, ResponseId, task, wt = chosen)$n == 1))
+
+# 3. Only valid attribute levels (no NA, nothing outside the design)
+stopifnot(
+  all(long$w %in% 1:2),
+  all(long$f %in% 1:3),
+  all(long$c %in% 1:3),
+  all(long$p %in% 1:4)
+)
+
+# 4. Codes vs. English texts (built from the wide file, since long has no texts)
+txt <- dat_anon |>
+  select(ResponseId, country,
+         matches("^t\\d[AB]_([wfcp]|(who|form|cost|finl)_en)$")) |>
+  pivot_longer(-c(ResponseId, country),
+               names_to = c("task", "profile", ".value"),
+               names_pattern = "t(\\d)([AB])_(.*)")
+
+maps_1to1 <- function(code, text, group) {
+  n_distinct(group, code, text) == n_distinct(group, code) &&
+    n_distinct(group, code, text) == n_distinct(group, text)
+}
+
+with(txt, stopifnot(
+  maps_1to1(w, who_en,  country),
+  maps_1to1(paste(f, w, c), form_en, country),
+  maps_1to1(c, cost_en, country),
+  maps_1to1(p, finl_en, country)
+))
+```
+
+```{r}
+#| label: long-factors
+long <- long |>
+  mutate(
+    w = factor(w, levels = 1:2, labels = c("All households", "Lowest-income third")),
+    f = factor(f, levels = 1:3, labels = c("Cash payment", "Energy bill discount", "Grocery voucher")),
+    c = factor(c, levels = 1:3, labels = c("Low", "Medium", "High")),
+    p = factor(p, levels = 1:4, labels = c("New national debt", "Joint EU borrowing",
+                                           "Smaller pension increase", "Tax surcharge top 5%"))
+  ) |>
+  # Descriptive names: cregg mislabels AMCEs when a single-letter feature name
+  # appears inside other coefficient names (e.g. "c" in "income").
+  rename(target = w, form = f, cost = c, financing = p)
+
+long |> count(target)
+```
+
+
+## Save
+
+```{r}
+#| label: save
+write_rds(long,     "data/clean/clean_long.rds")
+write_csv(long,     "data/clean/clean_long.csv")
+write_rds(dat_anon, "data/clean/survey_clean.rds")
+write_csv(dat_anon, "data/clean/survey_clean.csv")
+write_csv(sample_flow, "output/tables/sample_flow.csv")
+```
+
+## Export for digital Twins
+
+```{r}
+#| label: export-twins
+twins <- long |>
+  mutate(id = match(ResponseId, unique(ResponseId)), .before = 1)
+
+twins |> count(id) |> count(n)
+
+twins <- twins |>
+  select(-ResponseId, -StartDate, -EndDate, -RecordedDate, -Status, -Progress,
+         -Finished, -DistributionChannel, -`Last Seen Flow Element ID`,
+         -`Last Seen Question IDs`, -Q_DataPolicyViolations, -duration_s,
+         -src, -starts_with("Time_"))
+
+ncol(long) - ncol(twins)
+names(twins)
+```
+
+```{r}
+freeze_date <- "2026-11-27"
+write_csv(twins, paste0("data/clean/twins_long_", freeze_date, ".csv"))
+
+dim(twins)
+```
+
+

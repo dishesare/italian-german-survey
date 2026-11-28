@@ -1,0 +1,1558 @@
+---
+title: "02 – Analysis"
+format:
+  html:
+    toc: true
+editor: source
+---
+
+# Setup
+
+## Parameters
+
+All analysis decisions in one place.
+
+```{r}
+#| label: params
+age_cut <- 29   # young = age <= age_cut
+```
+
+## Data
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(patchwork)
+library(sandwich)  # cluster-robust variance matrix (vcovCL)
+library(lmtest)    # Wald test / coeftest with a custom variance matrix
+library(cregg)     # conjoint estimators: MMs, AMCEs, cj_anova
+
+long <- read_rds("data/clean/clean_long.rds") |>
+  mutate(
+    task           = as.integer(task),
+    country        = factor(country, levels = c("DE", "IT")),
+    age_group      = factor(if_else(age <= age_cut, "young", "older"),
+                            levels = c("young", "older")),
+    profile        = factor(profile, levels = c("A", "B")),
+    task_block     = factor(if_else(task <= 4, "tasks 1-4", "tasks 5-8")),
+    attr_order_txt = factor(attr_order_txt)
+  )
+```
+
+## Helpers
+
+```{r}
+#| label: helpers
+# Omnibus test of `by`-interactions, clustered by respondent (robustness check for cj_anova)
+wald_cl <- function(data, formula, by) {
+  m0 <- lm(formula, data = data)
+  m1 <- lm(update(formula, paste("~ . *", by)), data = data)
+  waldtest(m0, m1, vcov = vcovCL(m1, cluster = data$ResponseId), test = "F")
+}
+
+# One row (df, F, p) from a cj_anova / anova / waldtest result
+omni_row <- function(x) tibble(df = x$Df[2], F = x$F[2], p = x$`Pr(>F)`[2])
+
+# One coefficient from an OLS model with respondent-clustered SEs
+cl_term <- function(data, formula, term) {
+  m  <- lm(formula, data = data)
+  ct <- coeftest(m, vcov = vcovCL(m, cluster = data$ResponseId))
+  tibble(term      = term,
+         estimate  = ct[term, 1],
+         std.error = ct[term, 2],
+         p         = ct[term, 4],
+         lower     = estimate - 1.96 * std.error,
+         upper     = estimate + 1.96 * std.error)
+}
+
+# All attribute x `by` interaction terms (linear moderator), clustered SEs
+lin_mod <- function(data, by) {
+  d  <- filter(data, !is.na(.data[[by]]))
+  m  <- lm(update(f_cj, as.formula(paste(". ~ . *", by))), data = d)
+  ct <- coeftest(m, vcov = vcovCL(m, cluster = d$ResponseId))
+  as_tibble(ct[grepl(paste0(":", by), rownames(ct)), , drop = FALSE], rownames = "term")
+}
+
+# MMs and MM differences by subgroup `by`, restricted to the levels in `keep`
+mm_by <- function(data, by, keep = levels(main$financing)) {
+  bind_rows(
+    cj(data, f_cj, id = ~ ResponseId, estimate = "mm",             by = reformulate(by), h0 = 0.5),
+    cj(data, f_cj, id = ~ ResponseId, estimate = "mm_differences", by = reformulate(by))
+  ) |>
+    filter(level %in% keep) |>
+    select(statistic, BY, level, estimate, std.error, p, lower, upper) |>
+    as_tibble()
+}
+
+# Run `fun` on the pooled sample and separately for DE and IT
+by_cell <- function(data, by, fun = mm_by, ...) {
+  bind_rows(
+    pooled = fun(data, by, ...),
+    DE     = fun(filter(data, country == "DE"), by, ...),
+    IT     = fun(filter(data, country == "IT"), by, ...),
+    .id = "country"
+  )
+}
+```
+
+# Descriptives and design checks
+
+## Sample
+
+### Exclusion flow
+
+```{r}
+#| label: flow-read
+flow <- read_csv("output/tables/sample_flow.csv", show_col_types = FALSE)
+flow
+
+long |> distinct(ResponseId, country) |> count(country)
+```
+
+```{r}
+#| label: flow-table
+f <- flow |> filter(excl != "1 preview/test")
+
+flow_table <- bind_rows(
+  Raw      = f |> summarise(across(-excl, sum)),
+  Eligible = f |> filter(excl %in% c("6 incomplete", "kept")) |> summarise(across(-excl, sum)),
+  Usable   = f |> filter(excl == "kept") |> select(-excl),
+  .id = "stage"
+) |>
+  mutate(Total = DE + IT + unknown) |>
+  select(stage, DE, IT, unknown, Total)
+
+flow_table
+```
+
+### Country × age group
+
+```{r}
+#| label: sample-table
+long |>
+  distinct(ResponseId, country, age_group) |>
+  count(country, age_group) |>
+  pivot_wider(names_from = age_group, values_from = n, values_fill = 0) |>
+  mutate(Total = young + older)
+```
+
+### Sample composition
+
+```{r}
+#| label: sample-composition
+comp <- long |>
+  distinct(ResponseId, country, age_group, D7, D5, D6, D2, D3, D4, M1, E3) |>
+  pivot_longer(c(D7, D5, D6, D2, D3, D4, M1, E3), names_to = "variable", values_to = "level") |>
+  count(country, age_group, variable, level) |>
+  mutate(share = round(n / sum(n), 2), .by = c(country, age_group, variable)) |>
+  select(-n) |>
+  pivot_wider(names_from = c(country, age_group), values_from = share, values_fill = 0) |>
+  arrange(variable, level)
+
+comp
+```
+
+### Summary statistics and age distribution
+
+```{r}
+#| label: sample-numeric
+levels(long$C1b)
+levels(long$X2)
+
+num <- long |>
+  distinct(ResponseId, country, age_group, age, C1b, D1, X2,
+           fail_attention, fail_comp_target, fail_comp_eu) |>
+  mutate(lr = parse_number(as.character(D1)),
+         eu = parse_number(as.character(X2))) |>
+  summarise(
+    n                = n(),
+    age_median       = median(age),
+    age_min          = min(age),
+    age_max          = max(age),
+    pol_consent      = round(mean(as.integer(C1b) == 1, na.rm = TRUE), 2),
+    lr_mean          = round(mean(lr, na.rm = TRUE), 1),
+    lr_n             = sum(!is.na(lr)),
+    eu_mean          = round(mean(eu, na.rm = TRUE), 1),
+    eu_n             = sum(!is.na(eu)),
+    pass_attention   = round(mean(!fail_attention), 2),
+    pass_comp_target = round(mean(!fail_comp_target, na.rm = TRUE), 2),
+    pass_comp_eu     = round(mean(!fail_comp_eu, na.rm = TRUE), 2),
+    .by = c(country, age_group)
+  ) |>
+  arrange(country, age_group)
+
+num
+```
+
+```{r}
+#| label: age-hist
+long |>
+  distinct(ResponseId, country, age) |>
+  ggplot(aes(x = age)) +
+  geom_histogram(binwidth = 2) +
+  geom_vline(xintercept = age_cut + 0.5, linetype = "dashed") +
+  facet_wrap(~ country, ncol = 1) +
+  labs(x = "Age", y = "Respondents")
+```
+
+## Export: sample description (Table 1)
+
+```{r}
+#| label: export-table1
+write_csv(f,    "output/tables/t1_flow.csv")
+write_csv(comp, "output/tables/t1_composition.csv")
+write_csv(num,  "output/tables/t1_summary.csv")
+```
+
+## Data quality
+
+### Attention check
+
+```{r}
+#| label: attention
+qual <- long |>
+  distinct(ResponseId, country, age_group, E1, duration_s, n_chose_A,
+           fail_attention, fail_speed, fail_straight, fail_comp_target, fail_comp_eu)
+
+qual |> count(fail_attention, E1)
+
+qual |> filter(fail_attention) |> select(-ResponseId)
+median(qual$duration_s)
+```
+
+## Design diagnostics
+
+### Level frequencies
+
+```{r}
+#| label: level-freq
+freq <- long |>
+  pivot_longer(target:financing, names_to = "attribute", values_to = "level") |>
+  count(attribute, level) |>
+  mutate(share = n / sum(n), expected = 1 / n(), .by = attribute)
+
+freq
+```
+
+```{r}
+#| label: level-freq-test
+freq |>
+  summarise(p_value = chisq.test(n)$p.value, .by = attribute)
+```
+
+```{r}
+#| label: cost-by-country
+cost_eur <- tibble(
+  country = rep(c("DE", "IT"), each = 3),
+  cost    = factor(rep(c("Low", "Medium", "High"), 2), levels = levels(long$cost)),
+  eur_bn  = c(4.2, 8.3, 16.7, 2.6, 5.3, 10.6)
+)
+
+long |>
+  count(country, cost) |>
+  mutate(share = n / sum(n), .by = country) |>
+  left_join(cost_eur, by = c("country", "cost"))
+```
+
+### Position effect
+
+```{r}
+#| label: position-a
+resp_pos <- long |> distinct(ResponseId, country, age_group, n_chose_A)
+
+t.test(resp_pos$n_chose_A / 8, mu = 0.5)
+```
+
+### Attribute row order
+
+```{r}
+#| label: row-order
+ord <- long |>
+  distinct(ResponseId, attr_order_txt) |>
+  count(attr_order_txt) |>
+  mutate(share = n / sum(n))
+
+ord
+chisq.test(ord$n)
+```
+
+# Analysis of main effects
+
+## Main specification
+
+```{r}
+#| label: data-check
+nrow(long)
+names(long)
+long |> select(target:financing) |> map(levels)
+```
+
+```{r}
+#| label: main-data
+count(long, identical_pair)
+
+main  <- long |> filter(!identical_pair)
+young <- main |> filter(age_group == "young")
+
+f_cj <- chosen ~ target + form + cost + financing
+
+feat_labels <- list(
+  target    = "Who receives",
+  form      = "Form of relief",
+  cost      = "Total cost",
+  financing = "Financing"
+)
+
+nrow(main)
+n_distinct(main$ResponseId)
+```
+
+## Pooled MMs and AMCEs
+
+```{r}
+#| label: mm-pooled
+mm_pooled <- cj(main, f_cj, id = ~ ResponseId, feature_labels = feat_labels, estimate = "mm", h0 = 0.5)
+
+mm_pooled
+```
+
+```{r}
+#| label: mm-pooled-plot
+plot(mm_pooled, vline = 0.5)
+```
+
+```{r}
+#| label: amce-pooled
+amce_pooled <- cj(main, f_cj, id = ~ ResponseId, feature_labels = feat_labels)
+
+amce_pooled
+plot(amce_pooled)
+```
+
+## MMs per country
+
+```{r}
+#| label: mm-country
+mm_country <- cj(main, f_cj, id = ~ ResponseId, feature_labels = feat_labels, estimate = "mm",
+                 by = ~ country, h0 = 0.5)
+
+plot(mm_country, group = "country", vline = 0.5)
+```
+
+## MM differences IT - DE
+
+```{r}
+#| label: mm-diff-country
+mm_diff_country <- cj(main, f_cj, id = ~ ResponseId, feature_labels = feat_labels,
+                      estimate = "mm_differences", by = ~ country)
+
+mm_diff_country
+plot(mm_diff_country, vline = 0)
+```
+
+```{r}
+#| label: anova-country
+cj_anova(main, f_cj, by = ~ country)
+wald_cl(main, f_cj, "country")
+```
+
+## Design diagnostics on the main specification
+
+```{r}
+#| label: diagnostics
+cj_anova(main, f_cj, by = ~ profile)
+cj_anova(main, f_cj, by = ~ task_block)
+cj_anova(main, f_cj, by = ~ attr_order_txt)
+
+wald_cl(main, f_cj, "profile")
+wald_cl(main, f_cj, "task_block")
+wald_cl(main, f_cj, "attr_order_txt")
+```
+```{r}
+#| label: diag-export
+diag_freq <- freq |>
+  mutate(chisq_p = chisq.test(n)$p.value, .by = attribute) |>
+  mutate(feature = unname(unlist(feat_labels)[attribute]), .before = 1) |>
+  select(-attribute)
+
+tt <- t.test(resp_pos$n_chose_A / 8, mu = 0.5)
+ct <- chisq.test(ord$n)
+
+omni_by <- function(by) {
+  bind_rows(
+    cj_anova = omni_row(cj_anova(main, f_cj, by = reformulate(by))),
+    wald_cl  = omni_row(wald_cl(main, f_cj, by)),
+    .id = "test"
+  ) |>
+    rename(stat = F)
+}
+
+diag_tests <- bind_rows(
+  tibble(check = "position: share of A choices = 0.5", test = "t",
+         estimate = unname(tt$estimate), stat = unname(tt$statistic),
+         df = unname(tt$parameter), p = tt$p.value, n_resp = nrow(resp_pos)),
+  tibble(check = "row order: equal frequency of 6 orders", test = "chisq",
+         stat = unname(ct$statistic), df = unname(ct$parameter), p = ct$p.value,
+         n_resp = sum(ord$n)),
+  map(c(profile = "profile", task_block = "task_block", row_order = "attr_order_txt"), omni_by) |>
+    bind_rows(.id = "check") |>
+    mutate(check = paste("omnibus: attributes x", check), n_resp = n_distinct(main$ResponseId))
+)
+
+diag_freq
+diag_tests
+write_csv(diag_freq,  "output/tables/diag_level_freq.csv")
+write_csv(diag_tests, "output/tables/diag_tests.csv")
+```
+
+
+
+## Figures 1 and 2
+
+```{r}
+#| label: fig1-panels
+p_amce <- plot(amce_pooled) +
+  labs(title = "Pooled AMCEs", x = "Change in Pr(package chosen)") +
+  theme(legend.position = "none")
+
+p_mm <- plot(mm_country, group = "country", vline = 0.5) +
+  labs(title = "Marginal means by country", x = "Pr(package chosen)")
+
+p_diff <- plot(mm_diff_country, vline = 0) +
+  labs(title = "Difference IT - DE", x = "Difference in Pr(chosen)") +
+  theme(legend.position = "none")
+```
+
+```{r}
+#| label: fig-final
+#| fig-width: 6.3
+#| fig-height: 4.3
+no_y <- theme(axis.text.y = element_blank())
+
+fig1 <- p_amce
+
+fig2 <- p_mm | (p_diff + no_y)
+
+fig1
+fig2
+```
+
+### Export
+
+```{r}
+#| label: fig-export
+dir.create("output/figures", showWarnings = FALSE)
+
+ggsave("output/figures/fig1_amce_pooled.pdf", fig1, width = 120, height = 110, units = "mm")
+ggsave("output/figures/fig2_mm_country.pdf",  fig2, width = 160, height = 110, units = "mm")
+
+ggsave("output/figures/fig1_amce_pooled.png", fig1, width = 120, height = 110, units = "mm", dpi = 300)
+ggsave("output/figures/fig2_mm_country.png",  fig2, width = 160, height = 110, units = "mm", dpi = 300)
+```
+
+```{r}
+#| label: main-export
+main_effects <- bind_rows(
+  as_tibble(amce_pooled),
+  as_tibble(mm_pooled)
+) |>
+  mutate(n_resp = n_distinct(main$ResponseId)) |>
+  select(statistic, feature, level, estimate, std.error, p, lower, upper, n_resp)
+
+main_effects
+write_csv(main_effects, "output/tables/main_effects_pooled.csv")
+```
+
+
+# Main hypotheses
+
+## H1: Non-debt vs debt financing
+
+```{r}
+#| label: h-samples
+levels(main$financing)
+
+young |> distinct(ResponseId, country) |> count(country)
+```
+
+```{r}
+#| label: h1-mm
+mm_h1 <- cj(young, f_cj, id = ~ ResponseId, estimate = "mm",
+            by = ~ country, h0 = 0.5)
+
+mm_h1 |> filter(level %in% levels(main$financing))
+```
+
+### AMCEs against national debt
+
+```{r}
+#| label: h1-amce-national
+amce_h1_pooled  <- cj(young, f_cj, id = ~ ResponseId)
+amce_h1_country <- cj(young, f_cj, id = ~ ResponseId, by = ~ country)
+
+amce_h1_pooled  |> filter(level %in% levels(main$financing))
+amce_h1_country |> filter(level %in% levels(main$financing))
+```
+
+### AMCEs against EU debt
+
+```{r}
+#| label: h1-amce-eu
+young_eu <- young |> mutate(financing = fct_relevel(financing, "Joint EU borrowing"))
+
+amce_h1_eu_pooled  <- cj(young_eu, f_cj, id = ~ ResponseId)
+amce_h1_eu_country <- cj(young_eu, f_cj, id = ~ ResponseId, by = ~ country)
+
+amce_h1_eu_pooled  |> filter(level %in% levels(main$financing))
+amce_h1_eu_country |> filter(level %in% levels(main$financing))
+```
+
+### H1 table: AMCEs against both debt baselines
+
+```{r}
+#| label: h1-function
+h1_amce <- function(data) {
+  data_eu <- data |> mutate(financing = fct_relevel(financing, "Joint EU borrowing"))
+
+  bind_rows(
+    cj(data,    f_cj, id = ~ ResponseId)                   |> mutate(baseline = "national", country = "pooled"),
+    cj(data,    f_cj, id = ~ ResponseId, by = ~ country)   |> mutate(baseline = "national"),
+    cj(data_eu, f_cj, id = ~ ResponseId)                   |> mutate(baseline = "EU", country = "pooled"),
+    cj(data_eu, f_cj, id = ~ ResponseId, by = ~ country)   |> mutate(baseline = "EU")
+  ) |>
+    filter(level %in% c("Smaller pension increase", "Tax surcharge top 5%")) |>
+    select(country, baseline, level, estimate, std.error, p, lower, upper) |>
+    as_tibble()
+}
+
+h1_young <- h1_amce(young)
+h1_young
+```
+
+### Robustness: H1 for the full sample
+
+```{r}
+#| label: h1-full
+h1_full <- h1_amce(main)
+
+bind_rows(young = h1_young, full = h1_full, .id = "sample") |>
+  select(sample, country, baseline, level, estimate) |>
+  pivot_wider(names_from = sample, values_from = estimate) |>
+  mutate(diff = full - young)
+```
+
+### Young vs older, MM differences
+
+```{r}
+#| label: h1-age-mmdiff
+h1_age <- function(data) {
+  cj(data, f_cj, id = ~ ResponseId, estimate = "mm_differences", by = ~ age_group) |>
+    filter(level %in% levels(main$financing)) |>
+    select(BY, level, estimate, std.error, p, lower, upper) |>
+    as_tibble()
+}
+
+h1_age_mmdiff <- bind_rows(
+  pooled = h1_age(main),
+  DE     = h1_age(filter(main, country == "DE")),
+  IT     = h1_age(filter(main, country == "IT")),
+  .id = "country"
+)
+
+h1_age_mmdiff
+```
+
+### Export
+
+```{r}
+#| label: h1-omnibus-export
+h1_age_omni <- function(data) {
+  bind_rows(
+    cj_anova_all = omni_row(cj_anova(data, f_cj,               by = ~ age_group)),
+    cj_anova_fin = omni_row(cj_anova(data, chosen ~ financing, by = ~ age_group)),
+    wald_cl_all  = omni_row(wald_cl(data, f_cj,               "age_group")),
+    wald_cl_fin  = omni_row(wald_cl(data, chosen ~ financing, "age_group")),
+    .id = "test"
+  )
+}
+
+h1_age_omnibus <- bind_rows(
+  pooled = h1_age_omni(main),
+  DE     = h1_age_omni(filter(main, country == "DE")),
+  IT     = h1_age_omni(filter(main, country == "IT")),
+  .id = "country"
+)
+
+h1_age_omnibus
+write_csv(h1_age_omnibus, "output/tables/h1_age_omnibus.csv")
+```
+
+```{r}
+#| label: h1-results-export
+h1_amce_tab <- bind_rows(young = h1_young, full = h1_full, .id = "sample")
+
+write_csv(h1_amce_tab,               "output/tables/h1_amce.csv")
+write_csv(as_tibble(mm_h1),          "output/tables/h1_mm_young_country.csv")
+write_csv(h1_age_mmdiff,             "output/tables/h1_age_mmdiff.csv")
+```
+
+```{r}
+#| label: amce-young-export
+n_young <- young |>
+  distinct(ResponseId, country) |>
+  count(country = as.character(country), name = "n_resp") |>
+  add_row(country = "pooled", n_resp = n_distinct(young$ResponseId))
+
+amce_young <- bind_rows(
+  as_tibble(amce_h1_pooled)  |> mutate(country = "pooled"),
+  as_tibble(amce_h1_country) |> mutate(country = as.character(country))
+) |>
+  mutate(feature = unname(unlist(feat_labels)[as.character(feature)])) |>
+  left_join(n_young, by = "country") |>
+  select(country, statistic, feature, level, estimate, std.error, p, lower, upper, n_resp)
+
+amce_young
+write_csv(amce_young, "output/tables/amce_young.csv")
+```
+
+
+## H2: Does the EU-vs-national gap differ between IT and DE?
+
+```{r}
+#| label: h2-contrast
+# AMCE differences use the first financing level as reference
+stopifnot(levels(young$financing)[1] == "New national debt")
+
+h2_contrast <- function(data) {
+  bind_rows(
+    cj(data, f_cj, id = ~ ResponseId, estimate = "mm_differences",   by = ~ country),
+    cj(data, f_cj, id = ~ ResponseId, estimate = "amce_differences", by = ~ country)
+  ) |>
+    filter(level %in% levels(main$financing)) |>
+    select(statistic, level, estimate, std.error, p, lower, upper) |>
+    as_tibble()
+}
+
+h2_young <- h2_contrast(young)
+h2_young
+```
+
+### Full sample robustness
+
+```{r}
+#| label: h2-full
+h2_full <- h2_contrast(main)
+
+bind_rows(young = h2_young, full = h2_full, .id = "sample") |>
+  select(sample, statistic, level, estimate) |>
+  pivot_wider(names_from = sample, values_from = estimate) |>
+  mutate(diff = full - young)
+```
+
+### Omnibus tests
+
+```{r}
+#| label: h2-omnibus
+h2_omni <- function(data) {
+  bind_rows(
+    cj_anova_all = omni_row(cj_anova(data, f_cj,               by = ~ country)),
+    cj_anova_fin = omni_row(cj_anova(data, chosen ~ financing, by = ~ country)),
+    wald_cl_all  = omni_row(wald_cl(data, f_cj,               "country")),
+    wald_cl_fin  = omni_row(wald_cl(data, chosen ~ financing, "country")),
+    .id = "test"
+  )
+}
+
+h2_omnibus <- bind_rows(
+  young = h2_omni(young),
+  full  = h2_omni(main),
+  .id = "sample"
+)
+
+h2_omnibus
+```
+
+### Export
+
+```{r}
+#| label: h2-export
+h2_contrast_tab <- bind_rows(young = h2_young, full = h2_full, .id = "sample")
+
+write_csv(h2_contrast_tab, "output/tables/h2_contrast.csv")
+write_csv(h2_omnibus,      "output/tables/h2_omnibus.csv")
+```
+
+## H3: H1 conditional on perceived debt burden (M3)
+
+### Distribution of M3
+
+```{r}
+#| label: h3-m3-dist
+levels(main$M3)
+
+main |>
+  distinct(ResponseId, country, age_group, M3) |>
+  count(country, age_group, M3) |>
+  pivot_wider(names_from = c(country, age_group), values_from = n, values_fill = 0)
+```
+
+### Recode M3
+
+```{r}
+#| label: h3-recode
+# m3_burden = 5 - level position, so the first four M3 levels must be very large ... none
+stopifnot(levels(main$M3)[1] == "A very large burden",
+          levels(main$M3)[4] == "No burden at all")
+
+h3_full <- main |>
+  filter(M3 != "Don't know") |>
+  mutate(
+    m3_hl     = factor(if_else(M3 %in% c("A very large burden", "A large burden"), "high", "low"),
+                       levels = c("low", "high")),
+    m3_vl     = factor(if_else(M3 == "A very large burden", "very large", "other"),
+                       levels = c("other", "very large")),
+    m3_burden = 5 - as.integer(M3),
+    debt      = financing %in% c("New national debt", "Joint EU borrowing")
+  )
+
+h3_young <- h3_full |> filter(age_group == "young")
+
+h3_full |>
+  distinct(ResponseId, M3, m3_hl, m3_vl, m3_burden) |>
+  count(M3, m3_hl, m3_vl, m3_burden)
+```
+
+### High vs low burden
+
+```{r}
+#| label: h3a-mm
+h3a <- bind_rows(
+  young = by_cell(h3_young, "m3_hl"),
+  full  = by_cell(h3_full,  "m3_hl"),
+  .id = "sample"
+)
+
+h3a |> filter(statistic != "mm")
+```
+
+### Very large burden vs other
+
+```{r}
+#| label: h3b-mm
+h3b <- bind_rows(
+  young = by_cell(h3_young, "m3_vl"),
+  full  = by_cell(h3_full,  "m3_vl"),
+  .id = "sample"
+)
+
+h3b |>
+  filter(statistic != "mm") |>
+  select(sample, country, level, estimate, p, lower, upper)
+```
+
+### Debt vs non-debt contrast
+
+```{r}
+#| label: h3-agg
+h3_agg <- function(data, by) {
+  m  <- lm(as.formula(paste("chosen ~ debt *", by)), data = data)
+  ct <- coeftest(m, vcov = vcovCL(m, cluster = data$ResponseId))
+  k  <- nrow(ct)  # interaction term is always the last row
+  tibble(estimate  = ct[k, 1],
+         std.error = ct[k, 2],
+         p         = ct[k, 4],
+         lower     = estimate - 1.96 * std.error,
+         upper     = estimate + 1.96 * std.error)
+}
+
+h3_agg_tab <- bind_rows(
+  young_a = by_cell(h3_young, "m3_hl",     h3_agg),
+  young_b = by_cell(h3_young, "m3_vl",     h3_agg),
+  young_c = by_cell(h3_young, "m3_burden", h3_agg),
+  full_a  = by_cell(h3_full,  "m3_hl",     h3_agg),
+  full_b  = by_cell(h3_full,  "m3_vl",     h3_agg),
+  full_c  = by_cell(h3_full,  "m3_burden", h3_agg),
+  .id = "spec"
+) |>
+  separate_wider_delim(spec, delim = "_", names = c("sample", "coding"))
+
+h3_agg_tab
+```
+
+### Export
+
+```{r}
+#| label: h3-export
+h3_mm_tab <- bind_rows(a = h3a, b = h3b, .id = "coding")
+
+m3_dist <- main |>
+  distinct(ResponseId, country, age_group, M3) |>
+  count(country, age_group, M3)
+
+write_csv(h3_mm_tab,  "output/tables/h3_mm.csv")
+write_csv(h3_agg_tab, "output/tables/h3_agg.csv")
+write_csv(m3_dist,    "output/tables/h3_m3_dist.csv")
+```
+
+```{r}
+#| label: h3-penalty-export
+h3_penalty <- function(data, by) {
+  map(levels(droplevels(data[[by]])), \(g) {
+    d <- filter(data, .data[[by]] == g)
+    cl_term(d, chosen ~ debt, "debtTRUE") |>
+      mutate(group = g, n_resp = n_distinct(d$ResponseId))
+  }) |>
+    list_rbind()
+}
+
+h3_penalty_tab <- bind_rows(
+  young_a = by_cell(h3_young, "m3_hl", h3_penalty),
+  young_b = by_cell(h3_young, "m3_vl", h3_penalty),
+  full_a  = by_cell(h3_full,  "m3_hl", h3_penalty),
+  full_b  = by_cell(h3_full,  "m3_vl", h3_penalty),
+  .id = "spec"
+) |>
+  separate_wider_delim(spec, delim = "_", names = c("sample", "coding")) |>
+  select(sample, coding, country, group, estimate, std.error, p, lower, upper, n_resp)
+
+h3_penalty_tab
+write_csv(h3_penalty_tab, "output/tables/h3_penalty_by_group.csv")
+```
+
+
+## H4: EU attitude & EU debt
+
+### Recode X2 and diagnostics
+
+```{r}
+#| label: h4-recode
+h4_all <- main |>
+  mutate(eu = parse_number(as.character(X2)),
+         eu = if_else(eu %in% 0:10, eu, NA_real_))
+
+h4_all |>
+  distinct(ResponseId, country, age_group, eu) |>
+  summarise(n_all     = n(),
+            n_eu      = sum(!is.na(eu)),
+            eu_mean   = round(mean(eu, na.rm = TRUE), 1),
+            above_mid = round(mean(eu > 5,  na.rm = TRUE), 2),
+            at_mid    = round(mean(eu == 5, na.rm = TRUE), 2),
+            .by = c(country, age_group)) |>
+  arrange(country, age_group)
+
+h4_full  <- h4_all  |> filter(!is.na(eu))
+h4_young <- h4_full |> filter(age_group == "young")
+```
+
+### H4a: Does the EU-borrowing effect change with pro-EU attitude (X2)?
+
+```{r}
+#| label: h4a
+h4a <- function(data, by) {
+  cl_term(data,
+          reformulate(paste("financing *", by), response = "chosen"),
+          paste0("financingJoint EU borrowing:", by))
+}
+
+h4a_tab <- bind_rows(
+  young = by_cell(h4_young, "eu", h4a),
+  full  = by_cell(h4_full,  "eu", h4a),
+  .id = "sample"
+)
+
+h4a_tab
+```
+
+### H4b: Does X2 explain the IT-DE gap on EU borrowing?
+
+```{r}
+#| label: h4b
+f_h2    <- chosen ~ financing * country
+f_h4    <- chosen ~ financing * country + financing * eu
+h2_term <- "financingJoint EU borrowing:countryIT"
+
+h4b <- function(h2_data, h4_data) {
+  bind_rows(
+    h2_sample   = cl_term(h2_data, f_h2, h2_term),
+    x2_sample   = cl_term(h4_data, f_h2, h2_term),
+    x2_adjusted = cl_term(h4_data, f_h4, h2_term),
+    .id = "model"
+  )
+}
+
+h4b_tab <- bind_rows(
+  young = h4b(young, h4_young),
+  full  = h4b(main,  h4_full),
+  .id = "sample"
+)
+
+h4b_tab
+
+h4b_tab |>
+  select(sample, model, estimate) |>
+  pivot_wider(names_from = model, values_from = estimate) |>
+  mutate(shrink_pp = x2_sample - x2_adjusted)
+```
+
+### H4c (exploratory): IT-DE gap at given X2 values
+
+```{r}
+#| label: h4c
+f_h4c <- chosen ~ financing * country * eu_c
+
+h4c <- function(data, at) {
+  data |>
+    mutate(eu_c = eu - at) |>
+    cl_term(f_h4c, h2_term) |>
+    mutate(x2_at = at)
+}
+
+h4c_tab <- bind_rows(
+  young = map(c(6, 8, 10), \(x) h4c(h4_young, x)) |> list_rbind(),
+  full  = map(c(6, 8, 10), \(x) h4c(h4_full,  x)) |> list_rbind(),
+  .id = "sample"
+)
+
+h4c_tab
+```
+
+### Export
+
+```{r}
+#| label: h4-export
+h4_x2_dist <- h4_all |>
+  distinct(ResponseId, country, age_group, eu) |>
+  count(country, age_group, eu)
+
+write_csv(h4a_tab,    "output/tables/h4a_slopes.csv")
+write_csv(h4b_tab,    "output/tables/h4b_gap.csv")
+write_csv(h4c_tab,    "output/tables/h4c_gap_at_x2.csv")
+write_csv(h4_x2_dist, "output/tables/h4_x2_dist.csv")
+
+h4_x2_dist |> filter(eu == 10 | is.na(eu))
+```
+
+# Exploratory hypotheses
+
+## Discovery screen
+
+### Answer counts per candidate moderator
+
+```{r}
+#| label: e0-cells
+mods <- c("D1", "X2", "D6", "D7", "D2", "D3", "D4", "M1", "M3", "A3", "UserLanguage")
+
+resp <- main |> distinct(ResponseId, .keep_all = TRUE)
+
+e0_cells <- map(mods, \(m) count(resp, country, age_group, level = as.character(.data[[m]]))) |>
+  set_names(mods) |>
+  bind_rows(.id = "moderator") |>
+  pivot_wider(names_from = c(country, age_group), values_from = n, values_fill = 0)
+
+print(e0_cells, n = Inf)
+```
+
+### Recode moderators
+
+```{r}
+#| label: e0-recode
+add_mods <- function(d) {
+  d |> mutate(
+    d1_num = as.integer(str_extract(as.character(D1), "^\\d+")),
+    d1_lr  = factor(case_when(d1_num <= 4 ~ "left", d1_num >= 6 ~ "right"),
+                    levels = c("left", "right")),
+    x2_num = as.integer(str_extract(as.character(X2), "^\\d+")),
+    d2_num = match(as.character(D2), c("Lowest third", "Middle third", "Highest third")),
+    d3_bin = factor(case_when(str_detect(D3, "comfortably")      ~ "comfortable",
+                              str_detect(D3, "Coping|difficult") ~ "not comfortable"),
+                    levels = c("comfortable", "not comfortable")),
+    d4_bin = factor(case_when(str_detect(D4, "^I do")                    ~ "self",
+                              !is.na(D4) & !str_detect(D4, "Don't know") ~ "other"),
+                    levels = c("other", "self")),
+    m1_bin = factor(case_when(str_detect(M1, "great deal|Quite a lot") ~ "affected",
+                              str_detect(M1, "A little|Not at all")    ~ "not affected"),
+                    levels = c("not affected", "affected")),
+    d6_econ = fct_relevel(D6, "No"),
+    d7_bin = factor(if_else(D7 %in% c("Man", "Woman"), as.character(D7), NA),
+                    levels = c("Man", "Woman")),
+    lang   = factor(if_else(UserLanguage == "EN", "EN", "native"), levels = c("native", "EN")),
+    a3_bin = factor(if_else(A3 %in% c("Yes", "No"), as.character(A3), NA), levels = c("Yes", "No")),
+    m3_hl  = factor(case_when(M3 %in% c("A very large burden", "A large burden") ~ "high",
+                              M3 %in% c("A small burden", "No burden at all")    ~ "low"),
+                    levels = c("low", "high")),
+    e2a_ok = factor(case_when(as.integer(E2a) == 1    ~ "understood",
+                              as.integer(E2a) %in% 2:3 ~ "not understood"),
+                    levels = c("not understood", "understood")),
+    e2b_ok = factor(case_when(as.integer(E2b) == 1    ~ "understood",
+                              as.integer(E2b) %in% 2:3 ~ "not understood"),
+                    levels = c("not understood", "understood"))
+  )
+}
+
+main  <- add_mods(main)
+young <- add_mods(young)
+```
+
+### Omnibus screen
+
+```{r}
+#| label: e0-screen
+screen_one <- function(data, m) {
+  d    <- filter(data, !is.na(.data[[m]]))
+  n_by <- d |> distinct(ResponseId, .keep_all = TRUE) |> count(.data[[m]])
+  base <- tibble(n_resp    = sum(n_by$n),
+                 min_group = if (is.numeric(d[[m]])) NA else min(n_by$n))
+  if (nrow(n_by) < 2) return(mutate(base, test = "skipped: one group"))
+  bind_rows(
+    wald_cl  = omni_row(wald_cl(d, f_cj, m)),
+    cj_anova = if (!is.numeric(d[[m]])) omni_row(cj_anova(d, f_cj, by = reformulate(m))),
+    .id = "test"
+  ) |> bind_cols(base)
+}
+
+mods_screen <- c("country", "age_group", "d1_num", "d1_lr", "x2_num", "D6", "d7_bin",
+                 "d2_num", "d3_bin", "d4_bin", "e2a_ok", "e2b_ok", "m1_bin", "m3_hl", "a3_bin", "lang")
+samples <- list(young = young, full = main)
+
+e0_screen <- expand_grid(sample = names(samples), cell = c("pooled", "DE", "IT"),
+                         moderator = mods_screen) |>
+  mutate(res = pmap(list(sample, cell, moderator), \(s, ct, m) {
+    d <- samples[[s]]
+    if (ct != "pooled") d <- filter(d, country == ct)
+    screen_one(d, m)
+  })) |>
+  unnest(res) |>
+  group_by(sample, test) |>
+  mutate(p_holm = p.adjust(p, "holm")) |>
+  ungroup()
+
+e0_screen |> arrange(p) |> print(n = Inf)
+write_csv(e0_screen, "output/tables/e0_screen.csv")
+```
+
+```{r}
+#| label: e0-screen-plot
+#| fig-width: 10
+#| fig-height: 7
+mod_labels <- c(
+  country   = "Country (DE vs IT)",
+  age_group = "Age (young vs older)",
+  d1_lr     = "Left vs right",
+  d1_num    = "Left-right (0-10 scale)",
+  x2_num    = "Pro-EU (0-10 scale)",
+  D6        = "Studied economics",
+  d7_bin    = "Gender",
+  d2_num    = "Household income third",
+  d3_bin    = "Living comfortably vs not",
+  d4_bin    = "Pays own energy bills",
+  m1_bin    = "Hit hard by 2022 price rises",
+  m3_hl     = "Sees large debt burden for own generation",
+  a3_bin    = "Thinks government should help",
+  lang      = "Took survey in English",
+  e2a_ok = "Understood targeted payout",
+  e2b_ok = "Understood joint EU borrowing"
+)
+
+e0_screen |>
+  filter(test != "skipped: one group") |>
+  mutate(small = !is.na(min_group) & min_group < 20,
+         label = fct_reorder(mod_labels[moderator], -log10(p), .fun = max)) |>
+  ggplot(aes(x = -log10(p), y = label, shape = test, alpha = small)) +
+  geom_vline(xintercept = -log10(0.05), linetype = "dashed") +
+  geom_point(size = 2) +
+  scale_shape_manual(values = c(cj_anova = 16, wald_cl = 1), name = "Test") +
+  scale_alpha_manual(values = c(`FALSE` = 1, `TRUE` = 0.3), name = "Smallest group < 20") +
+  facet_grid(sample ~ cell) +
+  labs(x = "-log10(p)   (dashed line: p = 0.05)", y = NULL)
+
+ggsave("output/figures/e0_screen.png", width = 10, height = 7)
+```
+
+## Helpers for tables and plots
+
+```{r}
+#| label: show-helpers
+feat_of <- function(level) {
+  factor(case_when(level %in% levels(main$target)    ~ "Who receives",
+                   level %in% levels(main$form)      ~ "Form",
+                   level %in% levels(main$cost)      ~ "Total cost",
+                   level %in% levels(main$financing) ~ "Financing"),
+         levels = c("Who receives", "Form", "Total cost", "Financing"))
+}
+
+tab_diff <- function(x) {
+  x |>
+    filter(statistic != "mm") |>
+    mutate(feature = feat_of(level),
+           cell    = paste(sample, country),
+           value   = sprintf("%+.1f [%+.1f, %+.1f]%s", 100 * estimate, 100 * lower,
+                             100 * upper, if_else(p < 0.05, "*", ""))) |>
+    select(any_of("label"), feature, level, cell, value) |>
+    pivot_wider(names_from = cell, values_from = value) |>
+    arrange(feature)
+}
+
+plot_diff <- function(x, title, rows = "feature") {
+  x |>
+    filter(statistic != "mm") |>
+    mutate(feature = feat_of(level)) |>
+    ggplot(aes(x = 100 * estimate, y = level)) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    geom_pointrange(aes(xmin = 100 * lower, xmax = 100 * upper)) +
+    facet_grid(reformulate(c("sample", "country"), response = rows),
+               scales = "free_y", space = "free_y") +
+    labs(x = "Difference in choice probability (percentage points)", y = NULL, title = title) +
+    theme(text = element_text(size = 13))
+}
+```
+
+## E1: left vs right on targeting, cost and the tax surcharge
+
+```{r}
+#| label: e1-ideology
+e1_keep <- c(levels(main$target), levels(main$cost), levels(main$financing))
+
+e1_mm <- bind_rows(
+  young = by_cell(filter(young, !is.na(d1_lr)), "d1_lr", keep = e1_keep),
+  full  = by_cell(filter(main,  !is.na(d1_lr)), "d1_lr", keep = e1_keep),
+  .id = "sample"
+)
+
+e1_lin <- bind_rows(
+  young = by_cell(young, "d1_num", lin_mod),
+  full  = by_cell(main,  "d1_num", lin_mod),
+  .id = "sample"
+)
+
+e1_mm |> filter(statistic != "mm") |> print(n = Inf)
+e1_lin |> print(n = Inf)
+
+write_csv(e1_mm,  "output/tables/e1_ideology_mm.csv")
+write_csv(e1_lin, "output/tables/e1_ideology_linear.csv")
+```
+
+```{r}
+#| label: e1-plot
+tab_diff(e1_mm) |> knitr::kable()
+plot_diff(e1_mm, "E1: right minus left (positive = right-leaning choose it more often)")
+ggsave("output/figures/e1_ideology.png", width = 20, height = 15)
+```
+
+## E2: economists vs others on cash vs energy discount, targeting and pension restraint
+
+```{r}
+#| label: e2-econ
+e2_keep <- c(levels(main$target), levels(main$form), levels(main$cost), levels(main$financing))
+
+e2_mm <- bind_rows(
+  young = by_cell(filter(young, !is.na(d6_econ)), "d6_econ", keep = e2_keep),
+  full  = by_cell(filter(main,  !is.na(d6_econ)), "d6_econ", keep = e2_keep),
+  .id = "sample"
+)
+
+tab_diff(e2_mm) |> knitr::kable()
+plot_diff(e2_mm, "E2: economics minus others (positive = economists choose it more often)")
+ggsave("output/figures/e2_econ.png", width = 20, height = 15)
+write_csv(e2_mm, "output/tables/e2_econ_mm.csv")
+
+young |> distinct(ResponseId, .keep_all = TRUE) |> count(country, d6_econ, d1_lr)
+```
+
+## E3: self interest
+
+```{r}
+#| label: e3-self-interest
+#| fig-width: 15
+#| fig-height: 9
+e3_runs <- tribble(
+  ~moderator, ~feature,       ~label,
+  "d4_bin",   "Form",         "Pays own energy bills (self - other)",
+  "d3_bin",   "Who receives", "Not living comfortably (not - comfortable)",
+  "m1_bin",   "Total cost",   "Hit hard by 2022 prices (affected - not)"
+)
+
+e3_mm <- map(e3_runs$moderator, \(m) bind_rows(
+  young = by_cell(filter(young, !is.na(.data[[m]])), m, keep = e2_keep),
+  full  = by_cell(filter(main,  !is.na(.data[[m]])), m, keep = e2_keep),
+  .id = "sample")) |>
+  set_names(e3_runs$moderator) |>
+  bind_rows(.id = "moderator")
+
+e3_focus <- e3_mm |>
+  filter(statistic != "mm") |>
+  mutate(feature = as.character(feat_of(level))) |>
+  inner_join(e3_runs, by = c("moderator", "feature"))
+
+tab_diff(e3_focus) |> knitr::kable()
+plot_diff(e3_focus, "E3: self-interest (positive = group with the stake chooses it more often)",
+          rows = "label")
+ggsave("output/figures/e3_self_interest.png", width = 15, height = 9)
+
+e3_d2 <- bind_rows(
+  young = by_cell(young, "d2_num", lin_mod),
+  full  = by_cell(main,  "d2_num", lin_mod),
+  .id = "sample") |>
+  filter(str_detect(term, "^target")) |>
+  transmute(sample, country, pp = 100 * Estimate, se = 100 * `Std. Error`, p = `Pr(>|t|)`)
+
+knitr::kable(e3_d2, digits = 3)
+ggplot(e3_d2, aes(x = pp, y = country)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = pp - 1.96 * se, xmax = pp + 1.96 * se)) +
+  facet_wrap(~ sample) +
+  labs(x = "Change in targeting effect per income third up (pp)", y = NULL,
+       title = "E3: income third x targeting (negative = richer like targeting less)") +
+  theme(text = element_text(size = 13))
+ggsave("output/figures/e3_income_targeting.png", width = 12, height = 5)
+
+write_csv(e3_mm, "output/tables/e3_self_interest_mm.csv")
+write_csv(e3_d2, "output/tables/e3_income_linear.csv")
+```
+
+## E4: Italy vs Germany on targeting and form (do people prefer what they know?)
+
+```{r}
+#| label: e4-country
+#| fig-width: 15
+#| fig-height: 9
+e4_mm <- bind_rows(
+  young = mm_by(young, "country", keep = e2_keep),
+  full  = mm_by(main,  "country", keep = e2_keep),
+  .id = "sample"
+) |>
+  mutate(country = "IT - DE")
+
+tab_diff(e4_mm) |> knitr::kable()
+plot_diff(e4_mm, "E4: Italy minus Germany (positive = Italians choose it more often)")
+ggsave("output/figures/e4_country.png", width = 15, height = 9)
+write_csv(e4_mm, "output/tables/e4_country_mm.csv")
+```
+
+## E5: combinations of attributes (e.g. tax surcharge x targeting as redistribution)
+
+```{r}
+#| label: e5-combinations
+#| fig-width: 15
+#| fig-height: 9
+ac_mm <- function(data, a, second) {
+  data |>
+    mutate(combo = interaction(.data[[a]], .data[[second]], sep = " x ")) |>
+    cj(chosen ~ combo, id = ~ ResponseId, estimate = "mm", h0 = 0.5) |>
+    as_tibble() |>
+    mutate(level = as.character(level)) |>
+    separate_wider_delim(level, " x ", names = c(a, second)) |>
+    mutate(across(all_of(c(a, second)), \(x) factor(x, levels = levels(main[[cur_column()]])))) |>
+    select(all_of(c(a, second)), estimate, std.error, p, lower, upper)
+}
+
+ac_test <- function(data, a, second) {
+  m0 <- lm(reformulate(c(a, second), "chosen"), data = data)
+  m1 <- lm(reformulate(paste(a, "*", second), "chosen"), data = data)
+  bind_rows(
+    anova   = omni_row(anova(m0, m1)),
+    wald_cl = omni_row(waldtest(m0, m1, vcov = \(m) vcovCL(m, cluster = data$ResponseId))),
+    .id = "test"
+  )
+}
+
+e5_pairs <- list(fin_cost = c("financing", "cost"), fin_target = c("financing", "target"))
+
+e5_mm <- map(e5_pairs, \(p) bind_rows(
+  young = by_cell(young, p[1], ac_mm, second = p[2]),
+  full  = by_cell(main,  p[1], ac_mm, second = p[2]),
+  .id = "sample"))
+
+e5_test <- map(e5_pairs, \(p) bind_rows(
+  young = by_cell(young, p[1], ac_test, second = p[2]),
+  full  = by_cell(main,  p[1], ac_test, second = p[2]),
+  .id = "sample")) |>
+  bind_rows(.id = "pair")
+
+tab_ac <- function(x, b) {
+  x |>
+    mutate(cell  = paste(sample, country),
+           value = sprintf("%.1f [%.1f, %.1f]", 100 * estimate, 100 * lower, 100 * upper)) |>
+    select(financing, all_of(b), cell, value) |>
+    pivot_wider(names_from = cell, values_from = value)
+}
+
+plot_ac <- function(x, b, title) {
+  ggplot(x, aes(x = .data[[b]], y = 100 * estimate, colour = financing, group = financing)) +
+    geom_hline(yintercept = 50, linetype = "dashed") +
+    geom_pointrange(aes(ymin = 100 * lower, ymax = 100 * upper), position = position_dodge(width = 0.4)) +
+    geom_line(position = position_dodge(width = 0.4)) +
+    facet_grid(sample ~ country) +
+    labs(x = NULL, y = "Packages chosen (%)", colour = "Financing", title = title) +
+    theme(text = element_text(size = 13))
+}
+
+tab_ac(e5_mm$fin_cost, "cost") |> knitr::kable()
+plot_ac(e5_mm$fin_cost, "cost", "E5a: financing x total cost (parallel lines = no interaction)")
+ggsave("output/figures/e5_fin_cost.png", width = 15, height = 9)
+
+tab_ac(e5_mm$fin_target, "target") |> knitr::kable()
+plot_ac(e5_mm$fin_target, "target", "E5b: financing x who receives (parallel lines = no interaction)")
+ggsave("output/figures/e5_fin_target.png", width = 15, height = 9)
+
+knitr::kable(e5_test, digits = 3)
+
+write_csv(bind_rows(e5_mm, .id = "pair"), "output/tables/e5_combinations_mm.csv")
+write_csv(e5_test, "output/tables/e5_combinations_tests.csv")
+```
+
+## E6: should government help vs. cost?
+
+```{r}
+#| label: e6-a3-cost
+#| fig-width: 15
+#| fig-height: 9
+e6_mm <- bind_rows(
+  young = by_cell(filter(young, !is.na(a3_bin)), "a3_bin", keep = levels(main$cost)),
+  full  = by_cell(filter(main,  !is.na(a3_bin)), "a3_bin", keep = levels(main$cost)),
+  .id = "sample"
+)
+
+main |> distinct(ResponseId, .keep_all = TRUE) |> count(age_group, country, a3_bin)
+
+e6_mm |>
+  filter(statistic == "mm") |>
+  mutate(cell  = paste(sample, country),
+         value = sprintf("%.1f [%.1f, %.1f]", 100 * estimate, 100 * lower, 100 * upper)) |>
+  select(BY, level, cell, value) |>
+  pivot_wider(names_from = cell, values_from = value) |>
+  knitr::kable()
+
+e6_mm |>
+  filter(statistic == "mm") |>
+  ggplot(aes(x = level, y = 100 * estimate, colour = BY, group = BY)) +
+  geom_hline(yintercept = 50, linetype = "dashed") +
+  geom_pointrange(aes(ymin = 100 * lower, ymax = 100 * upper), position = position_dodge(width = 0.3)) +
+  geom_line(position = position_dodge(width = 0.3)) +
+  facet_grid(sample ~ country) +
+  labs(x = "Total cost", y = "Packages chosen (%)", colour = "Should government help?",
+       title = "E6: cost preferences by support for government help (descriptive, 'No' group is small)") +
+  theme(text = element_text(size = 13))
+ggsave("output/figures/e6_a3_cost.png", width = 15, height = 9)
+
+write_csv(e6_mm, "output/tables/e6_a3_cost_mm.csv")
+```
+
+## E7: age differences across all attributes
+
+```{r}
+#| label: e7-age
+#| fig-width: 15
+#| fig-height: 9
+e7_mm <- by_cell(main, "age_group", keep = e2_keep) |>
+  mutate(sample = "full")
+
+tab_diff(e7_mm) |> knitr::kable()
+plot_diff(e7_mm, "E7: older minus young (positive = older respondents choose it more often)")
+ggsave("output/figures/e7_age.png", width = 15, height = 9)
+write_csv(e7_mm, "output/tables/e7_age_mm.csv")
+```
+
+## E8: Does understanding targeting & EU debt change the results?
+
+```{r}
+#| label: e8-comprehension
+#| fig-width: 15
+#| fig-height: 9
+main |> distinct(ResponseId, .keep_all = TRUE) |> count(age_group, country, e2a_ok)
+main |> distinct(ResponseId, .keep_all = TRUE) |> count(age_group, country, e2b_ok)
+
+e8_runs <- tribble(
+  ~moderator, ~feature,       ~label,
+  "e2a_ok",   "Who receives", "Understood targeted payout is larger (understood - not)",
+  "e2b_ok",   "Financing",    "Understood joint EU borrowing (understood - not)"
+)
+
+e8_mm <- map(e8_runs$moderator, \(m) bind_rows(
+  young = by_cell(filter(young, !is.na(.data[[m]])), m, keep = e2_keep),
+  full  = by_cell(filter(main,  !is.na(.data[[m]])), m, keep = e2_keep),
+  .id = "sample")) |>
+  set_names(e8_runs$moderator) |>
+  bind_rows(.id = "moderator")
+
+e8_focus <- e8_mm |>
+  filter(statistic != "mm") |>
+  mutate(feature = as.character(feat_of(level))) |>
+  inner_join(e8_runs, by = c("moderator", "feature"))
+
+tab_diff(e8_focus) |> knitr::kable()
+plot_diff(e8_focus, "E8: does understanding the design change preferences? (positive = understood choose it more often)",
+          rows = "label")
+ggsave("output/figures/e8_comprehension.png", width = 15, height = 9)
+write_csv(e8_mm, "output/tables/e8_comprehension_mm.csv")
+```
+
+## Descriptives: inflation expectations (M2) and perceived bias (E3)
+
+```{r}
+#| label: desc-m2-e3
+#| fig-width: 15
+#| fig-height: 7
+resp_all <- main |> distinct(ResponseId, .keep_all = TRUE)
+
+m2_tab <- resp_all |>
+  filter(!is.na(M2)) |>
+  count(age_group, country, M2) |>
+  group_by(age_group, country) |>
+  mutate(share = 100 * n / sum(n)) |>
+  ungroup()
+
+bias_tab <- resp_all |>
+  filter(!is.na(E3)) |>
+  mutate(ideology = fct_na_value_to_level(d1_lr, level = "centre / not placed")) |>
+  count(country, ideology, E3) |>
+  group_by(country, ideology) |>
+  mutate(share = 100 * n / sum(n)) |>
+  ungroup()
+
+m2_tab |>
+  mutate(cell = paste(age_group, country), value = sprintf("%d (%.0f%%)", n, share)) |>
+  select(M2, cell, value) |>
+  pivot_wider(names_from = cell, values_from = value, values_fill = "0") |>
+  knitr::kable()
+
+ggplot(m2_tab, aes(x = share, y = M2, fill = country)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ age_group) +
+  labs(x = "Share of respondents (%)", y = NULL, fill = "Country",
+       title = "Expected price development over the next 12 months") +
+  theme(text = element_text(size = 13))
+ggsave("output/figures/desc_m2.png", width = 15, height = 7)
+
+bias_tab |>
+  mutate(cell = paste(country, ideology), value = sprintf("%d (%.0f%%)", n, share)) |>
+  select(E3, cell, value) |>
+  pivot_wider(names_from = cell, values_from = value, values_fill = "0") |>
+  knitr::kable()
+
+ggplot(bias_tab, aes(x = share, y = E3, fill = ideology)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ country) +
+  labs(x = "Share of respondents (%)", y = NULL, fill = "Left-right",
+       title = "Did the survey feel politically biased?") +
+  theme(text = element_text(size = 13))
+ggsave("output/figures/desc_e3.png", width = 15, height = 7)
+
+write_csv(m2_tab, "output/tables/desc_m2.csv")
+write_csv(bias_tab, "output/tables/desc_e3.csv")
+```
+
+# Master export
+
+```{r}
+#| label: master-export
+# 1. Attribute and level order lookup
+level_info <- tibble(
+  attribute = rep(c("Who receives", "Form", "Total cost", "Financing"),
+                  c(nlevels(main$target), nlevels(main$form), nlevels(main$cost), nlevels(main$financing))),
+  level     = c(levels(main$target), levels(main$form), levels(main$cost), levels(main$financing))
+) |>
+  mutate(level_order = row_number(), .by = attribute)
+
+# 2. Coded group sizes per moderator
+e0_groups <- map(c(mods_screen, "d6_econ"), \(m)
+  main |> distinct(ResponseId, .keep_all = TRUE) |>
+    count(age_group, country, group = as.character(.data[[m]]))) |>
+  set_names(c(mods_screen, "d6_econ")) |>
+  bind_rows(.id = "moderator")
+write_csv(e0_groups, "output/tables/e0_groups.csv")
+write_csv(e0_cells,  "output/tables/e0_cells.csv")
+
+# 3. How each moderator was coded
+e0_codings <- tribble(
+  ~moderator, ~rule, ~difference,
+  "country",   "DE vs IT (citizenship; residence decides for dual citizens)", "IT - DE",
+  "age_group", paste0("young: age <= age_cut (", age_cut, "); older: age > ", age_cut), "older - young",
+  "d1_lr",     "D1 0-4 = left, 6-10 = right; 5, DK, prefer not, not asked -> NA", "right - left",
+  "d1_num",    "D1 0-10 numeric; DK, prefer not, not asked -> NA", "per scale point right",
+  "x2_num",    "X2 0-10 numeric (10 = EU should go further); DK, prefer not, not asked -> NA", "per scale point pro-EU",
+  "D6",        "Studied economics/business/finance: Yes vs No (screen only)", "-",
+  "d6_econ",   "Same as D6, reference No", "Yes - No",
+  "d7_bin",    "Man vs Woman; other/prefer not -> NA", "Woman - Man",
+  "d2_num",    "D2 income third 1 = lowest ... 3 = highest; DK, prefer not -> NA", "per third up",
+  "d3_bin",    "comfortable vs not (coping, difficult, very difficult); DK -> NA", "not comfortable - comfortable",
+  "d4_bin",    "self (I pay) vs other (parents/family, included in rent, someone else); DK -> NA", "self - other",
+  "m1_bin",    "affected (great deal, quite a lot) vs not (a little, not at all); DK -> NA", "affected - not affected",
+  "m3_hl",     "high (very large, large) vs low (small, none); DK -> NA", "high - low",
+  "a3_bin",    "Yes vs No; DK -> NA", "No - Yes",
+  "lang",      "Survey taken in EN vs native language (DE/IT)", "EN - native",
+  "e2a_ok",    "understood (More) vs not (Same, Less); Don't remember -> NA", "understood - not understood",
+  "e2b_ok",    "understood (EU borrows, joint repayment) vs not (national alone, EU budget); DK -> NA", "understood - not understood"
+) |>
+  mutate(label = mod_labels[moderator], .after = moderator)
+write_csv(e0_codings, "output/tables/e0_codings.csv")
+
+# 4. One-line description per source file
+src_desc <- tribble(
+  ~source, ~source_description,
+  "e0_screen",             "Discovery screen: omnibus F-test per moderator x all attributes; cj_anova = main test, wald_cl = clustered robustness; Holm within sample x test",
+  "e0_cells",              "Respondent counts per raw answer category of candidate moderators, by country x age group",
+  "e0_groups",             "Respondent counts per coded moderator group, by country x age group",
+  "e0_codings",            "How each moderator was coded, NA rules and direction of differences",
+  "e1_ideology_mm",        "E1: MMs and MM differences right - left (d1_lr); targeting, cost, financing",
+  "e1_ideology_linear",    "E1 robustness: each attribute x left-right 0-10 (d1_num), OLS, clustered SE; change in AMCE per scale point",
+  "e2_econ_mm",            "E2: MMs and MM differences economics - other (d6_econ); all attributes",
+  "e3_self_interest_mm",   "E3: MMs and MM differences for d4_bin, d3_bin, m1_bin (column moderator); all attributes",
+  "e3_income_linear",      "E3: targeting x income third (d2_num) interaction; pp per third up, clustered SE",
+  "e4_country_mm",         "E4: MMs and MM differences IT - DE; all attributes",
+  "e5_combinations_mm",    "E5: MMs of combined levels, financing x cost and financing x targeting (column pair)",
+  "e5_combinations_tests", "E5: nested F-tests of financing x cost (6 df) and financing x targeting (3 df); anova = main, wald_cl = robustness",
+  "e6_a3_cost_mm",         "E6: cost MMs and differences No - Yes by A3; descriptive only, No group tiny",
+  "e7_age_mm",             "E7: MMs and MM differences older - young; all attributes; full sample",
+  "e8_comprehension_mm",   "E8: MMs and MM differences understood - not, E2a (targeted payout) and E2b (EU borrowing); all attributes",
+  "desc_m2",               "Descriptive: expected price development (M2), counts and shares by age group x country",
+  "desc_e3",               "Descriptive: perceived survey bias (E3), counts and shares by country x left-right",
+  "h1_age_omnibus",        "H1: omnibus tests age_group x attributes (all) and x financing; pooled, DE, IT",
+  "h1_age_mmdiff",         "H1: financing MM differences older - young; pooled, DE, IT; full sample",
+  "h1_amce",               "H1: financing AMCEs vs national debt and vs joint EU borrowing as reference; young and full, pooled and by country",
+  "h1_mm_young_country",   "H1: MMs of all attribute levels, young sample, by country (BY = DE/IT); p tests MM = 0.5",
+  "h2_contrast",           "H2: IT - DE differences in financing, young and full; statistic = mm_difference (all 4 levels) or amce_difference (vs national debt)",
+  "h2_omnibus",            "H2: omnibus tests country x attributes (all) and x financing; cj_anova = main, wald_cl = robustness; young and full",
+  "h3_agg",                "H3: debt x M3 interaction for three M3 codings (a high/low, b very large/other, c 1-4 scale); young and full, pooled/DE/IT; clustered SE",
+  "h3_m3_dist",            "H3: distribution of M3 answers (respondent counts), incl. DK",
+  "h3_mm",                 "H3: financing MMs and MM differences by M3 group (codings a and b); young and full, pooled/DE/IT",
+  "h4_x2_dist",            "H4: distribution of X2 (pro-EU 0-10) by country x age group, incl. NA (opt-outs, DK)",
+  "h4a_slopes",            "H4a: change in the EU borrowing effect (vs national debt) per X2 point (eu = pro-EU 0-10); pooled/DE/IT, young and full",
+  "h4b_gap",               "H4b: IT - DE gap in the EU borrowing effect (vs national debt); model = h2_sample (H2 model, all), x2_sample (same model, X2 answerers only), x2_adjusted (adds X2 interaction)",
+  "h4c_gap_at_x2",         "H4c (exploratory): IT - DE gap on EU borrowing evaluated at X2 = 6, 8, 10",
+  "sample_flow",           "Sample flow: respondents remaining after each cleaning and exclusion step",
+  "t1_composition",        "Table 1: sample composition, respondent characteristics by country x age group",
+  "t1_flow",             "Exclusion counts per cleaning step by country (as sample_flow, without the preview step); unknown = no country assigned",
+  "t1_summary",          "Table 1 summary per country x age group: n, age median/min/max, political-consent share, mean left-right and X2 (with n), pass rates for attention and both comprehension checks",
+    "main_effects_pooled",   "Main effects, full sample, pooled: AMCEs (vs first level) and MMs (p tests MM = 0.5) for all levels; numbers behind Figure 1. Figure 2 numbers are in e4_country_mm (sample = full)",
+  "diag_level_freq",       "Design check: profiles per attribute level vs uniform expectation; chisq_p = chi-squared test of equal frequencies per attribute",
+  "diag_tests",            "Design checks: position (t-test, share of A choices = 0.5), row order (chi-squared, 6 orders), omnibus tests attributes x profile / task block (1-4 vs 5-8) / row order; stat = t, chi-squared or F; cj_anova = classical, wald_cl = clustered",
+  "amce_young",            "AMCEs of all levels vs first level (financing reference = New national debt), young sample, pooled/DE/IT; n_resp = respondents per cell",
+  "h3_penalty_by_group",   "H3: debt penalty (debt-financed minus non-debt, chosen ~ debt) within each M3 group, codings a (high/low) and b (very large/other); young and full, pooled/DE/IT; clustered SE; n_resp = respondents per group"
+)
+
+master <- list.files("output/tables", pattern = "\\.csv$", full.names = TRUE) |>
+  set_names(\(f) tools::file_path_sans_ext(basename(f))) |>
+  map(\(f) read_csv(f, col_types = cols(.default = col_character()))) |>
+  bind_rows(.id = "source") |>
+  type_convert() |>
+  mutate(estimate  = coalesce(estimate, Estimate, pp / 100),
+         std.error = coalesce(std.error, `Std. Error`, se / 100),
+         p         = coalesce(p, `Pr(>|t|)`),
+         lower     = coalesce(lower, estimate - 1.96 * std.error),
+         upper     = coalesce(upper, estimate + 1.96 * std.error)) |>
+  select(-c(Estimate, `Std. Error`, `t value`, `Pr(>|t|)`, pp, se)) |>
+  left_join(level_info, by = "level") |>
+  relocate(source, attribute, level_order)
+
+master_slim <- master |>
+  filter(is.na(statistic) | statistic != "mm" |
+         source %in% c("h1_mm_young_country", "e6_a3_cost_mm")) |>
+  mutate(across(where(is.double), \(x) signif(x, 3)))
+
+write_csv(bind_rows(src_desc, master),      "output/master_results.csv",      na = "")
+write_csv(bind_rows(src_desc, master_slim), "output/master_results_slim.csv", na = "")
+
+anti_join(distinct(master, source), src_desc, by = "source")
+nrow(master_slim)
+file.size(c("output/master_results.csv", "output/master_results_slim.csv")) / 1e3
+```
