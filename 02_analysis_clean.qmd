@@ -15,6 +15,7 @@ All analysis decisions in one place.
 ```{r}
 #| label: params
 age_cut <- 29   # young = age <= age_cut
+excl_flags <- c("fail_attention", "fail_comp_target", "fail_comp_eu", "fail_speed", "fail_straight")
 ```
 
 ## Data
@@ -911,9 +912,11 @@ h3_full |>
 
 ```{r}
 #| label: h3a-mm
+keep_all <- c(levels(main$target), levels(main$form), levels(main$cost), levels(main$financing))
+
 h3a <- bind_rows(
-  young = by_cell(h3_young, "m3_hl"),
-  full  = by_cell(h3_full,  "m3_hl"),
+  young = by_cell(h3_young, "m3_hl", keep = keep_all),
+  full  = by_cell(h3_full,  "m3_hl", keep = keep_all),
   .id = "sample"
 )
 
@@ -925,8 +928,8 @@ h3a |> filter(statistic != "mm")
 ```{r}
 #| label: h3b-mm
 h3b <- bind_rows(
-  young = by_cell(h3_young, "m3_vl"),
-  full  = by_cell(h3_full,  "m3_vl"),
+  young = by_cell(h3_young, "m3_vl", keep = keep_all),
+  full  = by_cell(h3_full,  "m3_vl", keep = keep_all),
   .id = "sample"
 )
 
@@ -1255,7 +1258,7 @@ plot_diff <- function(x, title, rows = "feature") {
 
 ```{r}
 #| label: e1-ideology
-e1_keep <- c(levels(main$target), levels(main$cost), levels(main$financing))
+e1_keep <- keep_all
 
 e1_mm <- bind_rows(
   young = by_cell(filter(young, !is.na(d1_lr)), "d1_lr", keep = e1_keep),
@@ -1586,6 +1589,55 @@ write_csv(m2_tab, "output/tables/desc_m2.csv")
 write_csv(bias_tab, "output/tables/desc_e3.csv")
 ```
 
+# Robustness
+
+```{r}
+#| label: rob-flags
+young |>
+  select(ResponseId, country, all_of(excl_flags)) |>
+  distinct() |>
+  mutate(any_fail = if_any(all_of(excl_flags))) |>
+  summarise(n = n(), across(c(all_of(excl_flags), any_fail), sum), .by = country)
+
+long |> filter(age_group == "young") |> distinct(ResponseId, task, identical_pair) |> count(identical_pair)
+```
+
+```{r}
+#| label: rob-comp-na
+qual_young <- young |> distinct(ResponseId, country, E2a, E2b, fail_comp_target, fail_comp_eu)
+
+qual_young |> count(country, E2a, fail_comp_target)
+qual_young |> count(country, E2b, fail_comp_eu)
+```
+
+```{r}
+#| label: rob-h1-h2
+rob_h1_h2 <- function(y) {
+  amce <- cj(y, f_cj, id = ~ ResponseId)
+  h1   <- h1_amce(y)
+  h2   <- h2_contrast(y)
+  h2_F <- omni_row(cj_anova(y, chosen ~ financing, by = ~ country))
+
+  bind_rows(
+    "H1: Tax surcharge vs national debt"         = filter(amce, level == "Tax surcharge top 5%"),
+    "H1: EU borrowing vs national debt"          = filter(amce, level == "Joint EU borrowing"),
+    "H1: Pension restraint vs national debt"     = filter(amce, level == "Smaller pension increase"),
+    "Targeting: lowest-income third vs all households" = filter(amce, level == "Lowest-income third"),
+    "H1: Tax surcharge vs EU borrowing"          = filter(h1, country == "pooled", baseline == "EU", level == "Tax surcharge top 5%"),
+    "H1: Pension vs national debt, Italy"        = filter(h1, country == "IT", baseline == "national", level == "Smaller pension increase"),
+    "H1: Pension vs national debt, Germany"      = filter(h1, country == "DE", baseline == "national", level == "Smaller pension increase"),
+    "H2: Country x financing, omnibus (F)"       = tibble(estimate = h2_F$F, p = h2_F$p),
+    "H2: IT - DE, pension restraint (MM diff)"   = filter(h2, statistic == "mm_difference", level == "Smaller pension increase"),
+    "H2: IT - DE, national debt (MM diff)"       = filter(h2, statistic == "mm_difference", level == "New national debt"),
+    "H2: IT - DE, EU vs national (AMCE diff)"    = filter(h2, statistic == "amce_difference", level == "Joint EU borrowing"),
+    .id = "row"
+  ) |>
+    select(row, estimate, p, lower, upper)
+}
+
+rob_h1_h2(young)
+```
+
 # Master export
 
 ```{r}
@@ -1638,7 +1690,7 @@ src_desc <- tribble(
   "e0_cells",              "Respondent counts per raw answer category of candidate moderators, by country x age group",
   "e0_groups",             "Respondent counts per coded moderator group, by country x age group",
   "e0_codings",            "How each moderator was coded, NA rules and direction of differences",
-  "e1_ideology_mm",        "E1: MMs and MM differences right - left (d1_lr); targeting, cost, financing",
+    "e1_ideology_mm",        "E1: MMs and MM differences right - left (d1_lr); all attributes",
   "e1_ideology_linear",    "E1 robustness: each attribute x left-right 0-10 (d1_num), OLS, clustered SE; change in AMCE per scale point",
   "e2_econ_mm",            "E2: MMs and MM differences economics - other (d6_econ); all attributes",
   "e3_self_interest_mm",   "E3: MMs and MM differences for d4_bin, d3_bin, m1_bin (column moderator); all attributes",
@@ -1659,7 +1711,7 @@ src_desc <- tribble(
   "h2_omnibus",            "H2: omnibus tests country x attributes (all) and x financing; cj_anova = main, wald_cl = robustness; young and full",
   "h3_agg",                "H3: debt x M3 interaction for three M3 codings (a high/low, b very large/other, c 1-4 scale); young and full, pooled/DE/IT; clustered SE",
   "h3_m3_dist",            "H3: distribution of M3 answers (respondent counts), incl. DK",
-  "h3_mm",                 "H3: financing MMs and MM differences by M3 group (codings a and b); young and full, pooled/DE/IT",
+    "h3_mm",                 "H3: MMs and MM differences by M3 group (codings a and b); all attributes; young and full, pooled/DE/IT",
   "h4_x2_dist",            "H4: distribution of X2 (pro-EU 0-10) by country x age group, incl. NA (opt-outs, DK)",
   "h4a_slopes",            "H4a: change in the EU borrowing effect (vs national debt) per X2 point (eu = pro-EU 0-10); pooled/DE/IT, young and full",
   "h4b_gap",               "H4b: IT - DE gap in the EU borrowing effect (vs national debt); model = h2_sample (H2 model, all), x2_sample (same model, X2 answerers only), x2_adjusted (adds X2 interaction)",
@@ -1672,6 +1724,7 @@ src_desc <- tribble(
   "diag_level_freq",       "Design check: profiles per attribute level vs uniform expectation; chisq_p = chi-squared test of equal frequencies per attribute",
   "diag_tests",            "Design checks: position (t-test, share of A choices = 0.5), row order (chi-squared, 6 orders), omnibus tests attributes x profile / task block (1-4 vs 5-8) / row order; stat = t, chi-squared or F; cj_anova = classical, wald_cl = clustered",
   "amce_young",            "AMCEs of all levels vs first level (financing reference = New national debt), young sample, pooled/DE/IT; n_resp = respondents per cell",
+    "robustness_exclusions", "Robustness: key estimates (row) per exclusion sample (exclusion: Main, one flag at a time, All exclusions); proportions except the omnibus row (F statistic); n_young / n_all = respondents remaining",
   "h3_penalty_by_group",   "H3: debt penalty (debt-financed minus non-debt, chosen ~ debt) within each M3 group, codings a (high/low) and b (very large/other); young and full, pooled/DE/IT; clustered SE; n_resp = respondents per group"
 )
 
@@ -1949,5 +2002,95 @@ tab_codings
 tex <- knitr::kable(tab_codings, format = "latex", booktabs = TRUE, align = "llll")
 tex <- sub("{llll}", "{L{3.2cm}L{6.2cm}L{3.2cm}L{3.2cm}}", tex, fixed = TRUE)
 writeLines(tex, "output/tables/tab_codings.tex")
+```
+
+
+
+```{r}
+#| label: rob-rest
+rob_rest <- function(d) {
+  y    <- filter(d, age_group == "young")
+  d_h3 <- y |> filter(M3 != "Don't know") |>
+    mutate(debt = financing %in% c("New national debt", "Joint EU borrowing"))
+  d_h4 <- y |> mutate(eu = parse_number(as.character(X2)),
+                      eu = if_else(eu %in% 0:10, eu, NA_real_)) |>
+    filter(!is.na(eu))
+  e1   <- mm_by(filter(y, !is.na(d1_lr)), "d1_lr",
+                keep = c("Tax surcharge top 5%", "Lowest-income third")) |>
+    filter(statistic == "mm_difference")
+
+  bind_rows(
+    "Age: older - young, pension restraint (MM diff, all ages)" = filter(h1_age(d), level == "Smaller pension increase"),
+    "H3: Debt x burden, high vs low"                            = h3_agg(d_h3, "m3_hl"),
+    "H4: IT - DE gap, EU vs national, X2-adjusted"              = cl_term(d_h4, f_h4, h2_term),
+    "H4: EU-borrowing effect per X2 point, pooled"              = h4a(d_h4, "eu"),
+    "H4: EU-borrowing effect per X2 point, Italy"               = h4a(filter(d_h4, country == "IT"), "eu"),
+    "H4: EU-borrowing effect per X2 point, Germany"             = h4a(filter(d_h4, country == "DE"), "eu"),
+    "Ideology: right - left, tax surcharge (MM diff)"           = filter(e1, level == "Tax surcharge top 5%"),
+    "Ideology: right - left, targeting (MM diff)"               = filter(e1, level == "Lowest-income third"),
+    .id = "row"
+  ) |>
+    select(row, estimate, p, lower, upper)
+}
+
+key_estimates <- function(d) {
+  bind_rows(rob_h1_h2(filter(d, age_group == "young")), rob_rest(d)) |>
+    as_tibble()
+}
+
+key_estimates(main) |> print(n = Inf)
+```
+
+```{r}
+#| label: rob-samples
+main_fl <- main |> mutate(across(all_of(excl_flags), \(x) coalesce(x, TRUE)))
+
+rob_samples <- c(
+  list(Main = main_fl),
+  map(set_names(excl_flags), \(f) filter(main_fl, !.data[[f]])),
+  list(`All exclusions` = filter(main_fl, !if_any(all_of(excl_flags))))
+)
+
+rob <- imap(rob_samples, \(d, s) key_estimates(d) |>
+              mutate(sample  = s,
+                     n_young = n_distinct(d$ResponseId[d$age_group == "young"]),
+                     n_all   = n_distinct(d$ResponseId))) |>
+  list_rbind()
+
+write_csv(rename(rob, exclusion = sample), "output/tables/robustness_exclusions.csv")
+
+rob |> distinct(sample, n_young, n_all)
+```
+
+```{r}
+##| label: rob-table
+sample_labels <- c(Main = "Main", fail_attention = "Attention", fail_comp_target = "Compr.: targeting",
+                   fail_comp_eu = "Compr.: EU", fail_speed = "Speeders",
+                   fail_straight = "Straightliners", `All exclusions` = "All")
+
+rob_cells <- rob |>
+  left_join(rob |> filter(sample == "Main") |> select(row, p_main = p), by = "row") |>
+  mutate(est  = if_else(str_detect(row, "\\(F\\)"), sprintf("%.2f", estimate), sprintf("%+.1f", 100 * estimate)),
+         star = if_else(p < 0.05, "*", ""),
+         dag  = if_else((p < 0.05) != (p_main < 0.05), "$^\\dagger$", ""),
+         cell = paste0(est, star, dag, " (", fmt_p(p), ")"),
+         row  = str_remove(row, "^H\\d: ")) |>
+  select(row, sample, cell)
+
+rob_n <- rob |>
+  distinct(sample, n_young, n_all) |>
+  pivot_longer(c(n_young, n_all), names_to = "row", values_to = "cell") |>
+  mutate(row  = if_else(row == "n_young", "Respondents, 18-29", "Respondents, all ages (age row)"),
+         cell = as.character(cell))
+
+tab_rob <- bind_rows(rob_cells, rob_n) |>
+  mutate(sample = unname(sample_labels[sample])) |>
+  pivot_wider(names_from = sample, values_from = cell)
+
+tab_rob
+
+tex <- knitr::kable(tab_rob, format = "latex", booktabs = TRUE, escape = FALSE, align = c("l", rep("r", 7)))
+tex <- gsub("< 0.001", "$<$ 0.001", tex, fixed = TRUE)
+writeLines(tex, "output/tables/tab_robustness_exclusions.tex")
 ```
 
