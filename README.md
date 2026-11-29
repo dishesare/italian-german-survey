@@ -1,11 +1,17 @@
 # Italian-German inflation relief survey
 
-FSS group project (Bocconi, 2026/27): conjoint survey experiment on inflation relief packages, Germany vs Italy. This repo contains the R code only. The survey data are not included.
+FSS group project (Bocconi, 2026/27): conjoint survey experiment on inflation relief packages, Germany vs Italy. This repo contains the R code and the design registry of package proposals. No respondent data are included.
 
 ## Files
 
 - `01_import_clean.qmd`: reads the Qualtrics CSV exports, applies the exclusion rules, cleans the data and writes it to `data/clean/`.
 - `02_analysis_clean.qmd`: conjoint analysis (marginal means, AMCEs, subgroup tests); writes tables to `output/tables/` and figures to `output/figures/`.
+- `main_analysis.qmd`: shared analysis for one selected dataset (human, digital twins or synthetic population), chosen with the `dataset` parameter.
+- `sensitivity_analysis.qmd`: shared models and sensitivity analyses across the selected datasets.
+- `0_running.qmd`: launcher that renders one of the four notebooks above (see "Analysis notebook launcher").
+- `synthetic_packages/FSS_extended_randomized_package_proposals.csv`: registry of randomized package proposals (design metadata, no responses).
+- `FSS_ANALYSIS_README.md`: data paths and run details for the three-sample notebooks.
+- `LICENSE`: license for the code.
 
 ## How to run
 
