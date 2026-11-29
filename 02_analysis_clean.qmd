@@ -1104,6 +1104,31 @@ h4c_tab <- bind_rows(
 h4c_tab
 ```
 
+### H4d: EU-borrowing effect at each X2 value (for plotting)
+
+```{r}
+#| label: h4d
+h4_at <- function(data, by, at = 0:10) {
+  m <- lm(reformulate(paste("financing *", by), response = "chosen"), data = data)
+  V <- vcovCL(m, cluster = data$ResponseId)
+  b <- c("financingJoint EU borrowing", paste0("financingJoint EU borrowing:", by))
+  tibble(x2_at     = at,
+         estimate  = coef(m)[b[1]] + at * coef(m)[b[2]],
+         std.error = sqrt(V[b[1], b[1]] + at^2 * V[b[2], b[2]] + 2 * at * V[b[1], b[2]]),
+         lower     = estimate - 1.96 * std.error,
+         upper     = estimate + 1.96 * std.error)
+}
+
+h4d_tab <- bind_rows(
+  young = by_cell(h4_young, "eu", h4_at),
+  full  = by_cell(h4_full,  "eu", h4_at),
+  .id = "sample"
+)
+
+h4d_tab |> filter(sample == "young", x2_at %in% c(0, 10))
+write_csv(h4d_tab, "output/tables/h4d_effect_at_x2.csv")
+```
+
 ### Export
 
 ```{r}
@@ -1716,7 +1741,7 @@ src_desc <- tribble(
   "h4a_slopes",            "H4a: change in the EU borrowing effect (vs national debt) per X2 point (eu = pro-EU 0-10); pooled/DE/IT, young and full",
   "h4b_gap",               "H4b: IT - DE gap in the EU borrowing effect (vs national debt); model = h2_sample (H2 model, all), x2_sample (same model, X2 answerers only), x2_adjusted (adds X2 interaction)",
   "h4c_gap_at_x2",         "H4c (exploratory): IT - DE gap on EU borrowing evaluated at X2 = 6, 8, 10",
-  "sample_flow",           "Sample flow: respondents remaining after each cleaning and exclusion step",
+  "sample_flow",   "h4d_effect_at_x2",      "H4d (plotting): EU-borrowing effect vs national debt at X2 = 0-10 (x2_at), from the H4a model; pooled/DE/IT, young and full; clustered SE",           "Sample flow: respondents remaining after each cleaning and exclusion step",
   "t1_composition",        "Table 1: sample composition, respondent characteristics by country x age group",
   "t1_flow",             "Exclusion counts per cleaning step by country (as sample_flow, without the preview step); unknown = no country assigned",
   "t1_summary",          "Table 1 summary per country x age group: n, age median/min/max, political-consent share, mean left-right and X2 (with n), pass rates for attention and both comprehension checks",
