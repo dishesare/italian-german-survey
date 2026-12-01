@@ -1,0 +1,24 @@
+[
+  {
+    "country": "Italy",
+    "profiles": 300,
+    "broad_age_sex_citizenship_cells": 16,
+    "broad_joint_max_abs_deviation_pp": 2.977125254627931,
+    "broad_joint_total_variation_percent": 7.045571801406244,
+    "exact_age_sex_citizenship_cells": 332,
+    "exact_joint_cells_present": 173,
+    "exact_joint_total_variation_percent": 14.990144831690905,
+    "imputed_age_sex_citizenship_cells": 0
+  },
+  {
+    "country": "Germany",
+    "profiles": 300,
+    "broad_age_sex_citizenship_cells": 16,
+    "broad_joint_max_abs_deviation_pp": 2.2283134338852832,
+    "broad_joint_total_variation_percent": 9.1683324552748,
+    "exact_age_sex_citizenship_cells": 332,
+    "exact_joint_cells_present": 189,
+    "exact_joint_total_variation_percent": 16.683958932770484,
+    "imputed_age_sex_citizenship_cells": 2
+  }
+]

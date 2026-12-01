@@ -1,0 +1,85 @@
+{
+  "status": "complete",
+  "completed_utc": "2026-12-01T11:51:45.814762+00:00",
+  "model": "gpt-6-luna",
+  "reasoning_effort": "medium",
+  "worker_limit": 12,
+  "profiles": 600,
+  "profiles_by_country": {
+    "Italy": 300,
+    "Germany": 300
+  },
+  "preference_statements": 600,
+  "choice_profiles": 600,
+  "choices": 14400,
+  "base_choices": 9600,
+  "mirror_choices": 4800,
+  "alternative_rows": 28800,
+  "preference_statements_explicitly_undetermined": 443,
+  "preference_uniqueness": 600,
+  "country_summary": [
+    {
+      "country": "Italy",
+      "profiles": 300,
+      "profiles_with_preference_statements": 300,
+      "profiles_with_24_choices": 300,
+      "base_tasks": 4800,
+      "mirror_tasks": 2400,
+      "package_A_share_base": 0.516875,
+      "first_displayed_share_base": 0.5089583333333333,
+      "mirror_agreement": 0.89375,
+      "n_mirror_comparisons": 2400
+    },
+    {
+      "country": "Germany",
+      "profiles": 300,
+      "profiles_with_preference_statements": 300,
+      "profiles_with_24_choices": 300,
+      "base_tasks": 4800,
+      "mirror_tasks": 2400,
+      "package_A_share_base": 0.5335416666666667,
+      "first_displayed_share_base": 0.496875,
+      "mirror_agreement": 0.91,
+      "n_mirror_comparisons": 2400
+    }
+  ],
+  "interpretation": [
+    "Age, statistical sex, and broad citizenship margins reproduce Eurostat 2025 adult-population counts within each country.",
+    "Education, main activity, household-income decile, EU attitudes, redistribution attitudes, trust in the European Parliament, and left-right self-placement are assigned independently to match separate ESS11 country-level weighted margins.",
+    "The independent assignment does not preserve correlations among age, education, employment, income, household composition, and attitudes; the joint profiles are not population-representative.",
+    "Household member counts approximate ESS11 published means and quartiles and are not calibrated to a full household-size distribution.",
+    "ESS11 is from 2023/24 and covers ages 15+; Eurostat demographics are 2025 and cover ages 18+, so source periods and universes differ slightly.",
+    "Both preference and choice prompts used the full synthetic profile, including survey-answer fields corresponding to pre-choice and post-choice information.",
+    "Some supplied fields correspond to post-choice questions in the original human survey. Their use before simulated choices makes this a retrospective cue-response simulation, not prospective prediction.",
+    "Unsupported questionnaire fields come from independent country-margin draws based on a 203-person non-probability human survey; they are not national response estimates and do not preserve correlations.",
+    "Choice outputs are conditional on the complete supplied profile, the generated preference statement, and the specified package prompts.",
+    "Synthetic outputs do not constitute survey responses or estimates of population preferences.",
+    "Use the 16 base tasks for primary descriptive model outputs; mirrors are repeated-task diagnostics."
+  ],
+  "joint_demographic_audit": [
+    {
+      "country": "Italy",
+      "profiles": 300,
+      "broad_age_sex_citizenship_cells": 16,
+      "broad_joint_max_abs_deviation_pp": 2.977125254627931,
+      "broad_joint_total_variation_percent": 7.045571801406244,
+      "exact_age_sex_citizenship_cells": 332,
+      "exact_joint_cells_present": 173,
+      "exact_joint_total_variation_percent": 14.990144831690905,
+      "imputed_age_sex_citizenship_cells": 0
+    },
+    {
+      "country": "Germany",
+      "profiles": 300,
+      "broad_age_sex_citizenship_cells": 16,
+      "broad_joint_max_abs_deviation_pp": 2.2283134338852832,
+      "broad_joint_total_variation_percent": 9.1683324552748,
+      "exact_age_sex_citizenship_cells": 332,
+      "exact_joint_cells_present": 189,
+      "exact_joint_total_variation_percent": 16.683958932770484,
+      "imputed_age_sex_citizenship_cells": 2
+    }
+  ],
+  "full_profile_representativeness": "No. Eurostat demographics are calibrated to joint age x sex x citizenship cells, but ESS and FSS survey fields are assigned as separate margins and do not have validated joint population distributions.",
+  "choice_prompt_information": "Complete profile including survey fields for pre-choice and post-choice information, plus frozen preference statement and 24 tasks."
+}

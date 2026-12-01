@@ -1,0 +1,134 @@
+{
+  "status": "complete",
+  "profiles": 600,
+  "profiles_by_country": {
+    "IT": 300,
+    "DE": 300
+  },
+  "seed": 20261130,
+  "demographic_source": "Eurostat 2025 adult age x sex x citizenship profiles from v2",
+  "additional_source": "European Social Survey Round 11 (2023), integrated file edition 4.2; ESS portal Analysis charts, weighted by pspwght",
+  "attitude_and_socioeconomic_variables": [
+    "eu_unification",
+    "income_inequality_reduction",
+    "trust_european_parliament",
+    "left_right_selfplacement",
+    "education_es_isced",
+    "main_activity",
+    "household_income_decile"
+  ],
+  "household_size": "Approximate assignments constrained to ESS11 portal country means and quartiles; full marginal distribution unavailable in public chart",
+  "joint_distribution": "NOT calibrated. ESS covariates were assigned independently by country to match separate weighted marginal distributions. No cross-variable association is represented.",
+  "representativeness": "Not a probability sample and not jointly population-representative. Fixed 300/300 country allocation; country-level marginals matched separately. Synthetic profiles, not persons.",
+  "ess_round_note": "ESS11 fieldwork 2023/24 and target population includes ages 15+; profiles retain Eurostat 2025 ages 18+. Separate-source/time/scope mismatch is documented.",
+  "source_variables": {
+    "eu_unification": "ESS11 EUFTF: 0=unification has gone too far, 10=unification should go further",
+    "income_inequality_reduction": "ESS11 GINCDIF: 1=agree strongly government should reduce income differences, 5=disagree strongly",
+    "trust_european_parliament": "ESS11 TRSTEP: trust in European Parliament, 0-10",
+    "left_right_selfplacement": "ESS11 LRSCALE: left-right self-placement, 0-10",
+    "education_es_isced": "ESS11 EISCED: harmonised educational attainment category",
+    "main_activity": "ESS11 MNACTIC: main activity in the last seven days, post-coded",
+    "household_income_decile": "ESS11 HINCTNTA: household net income decile within country"
+  },
+  "portal_url": "https://ess.sikt.no/en/datafile/242aaa39-3bbb-40f5-98bf-bfb1ce53d8ef",
+  "data_doi": "10.21338/ess11e04_2",
+  "round_sample_n": {
+    "eu_unification": 46200,
+    "income_inequality_reduction": 49131,
+    "trust_european_parliament": 46705,
+    "left_right_selfplacement": 42310,
+    "education_es_isced": 49896,
+    "main_activity": 49824,
+    "household_income_decile": 38879
+  },
+  "reference_date": "2025-01-01",
+  "source_urls": {
+    "demo_pjan": "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/demo_pjan?geo=IT&geo=DE&time=2025&sex=M&sex=F&unit=NR",
+    "migr_pop2ctz": "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/migr_pop2ctz?geo=IT&geo=DE&time=2025&sex=M&sex=F&unit=NR"
+  },
+  "source_sha256": {
+    "demo_pjan": "997339ec64b3cf82da89ed22e03988103a2684ba22385a60aabc267f111f8a8c",
+    "migr_pop2ctz": "d353faa77ef6e9181c8483e89e03399f5fde719824c8fe4f8c8dea6943b94d12"
+  },
+  "source_checks": {
+    "IT": {
+      "adult_population_count": 50177462.0,
+      "exact_age_sex_citizenship_cells": 166,
+      "imputed_cells": 0,
+      "profiles": 300
+    },
+    "DE": {
+      "adult_population_count": 69602098.0,
+      "exact_age_sex_citizenship_cells": 164,
+      "imputed_cells": 2,
+      "profiles": 300
+    }
+  },
+  "citizenship_definition": "NAT versus FOR_STLS (foreign citizens or stateless), Eurostat broad groups",
+  "oldest_age_handling": "demo_pjan Y_OPEN and migr_pop2ctz Y_GE100 retained as 100+; where migr_pop2ctz has no oldest cell, citizenship share is imputed from ages 95-99 within sex",
+  "choice_reuse": {
+    "status": "not_reused",
+    "newly_generated_profiles": 600,
+    "choice_source": "choices.jsonl",
+    "previous_choice_files_used": false
+  },
+  "choice_generation": "Freshly generated in v4 after all 600 full-profile preference statements were complete; each profile made 24 choices using the full profile, its generated preference statement, and package task details.",
+  "choice_covariate_limit": "The choice stage received all supplied profile fields and the generated preference statement. Some profile fields correspond to post-choice questions in the original survey and are therefore retrospective cues, not outcomes of generated choices.",
+  "completed_utc": "2026-12-01T11:51:45.814762+00:00",
+  "model": "gpt-6-luna",
+  "reasoning_effort": "medium",
+  "preference_statements": 600,
+  "choice_profiles": 600,
+  "choice_rows": 14400,
+  "analysis_long_rows": 28800,
+  "preference_generation": "Freshly generated for all 600 profiles using Eurostat demographic fields, ESS-derived fields, and synthetic survey-answer fields for information corresponding to both pre-choice and post-choice questions; package tasks and choices were withheld.",
+  "version": "v4_prepost_profile",
+  "date": "2026-12-01",
+  "profile_survey_fields": [
+    "A3",
+    "M3",
+    "X2",
+    "E2a",
+    "E2b",
+    "D5",
+    "D6",
+    "D7",
+    "D4",
+    "D2",
+    "D3",
+    "M1",
+    "M2",
+    "D1",
+    "E3"
+  ],
+  "survey_answer_source": "Unsupported questionnaire fields are independently sampled from country-specific margins of the 203-person non-probability human survey. ESS analogues are separately assigned to published weighted country margins. These fields are synthetic profile inputs, not nationally representative estimates.",
+  "user_requested_profile_timing": "Both pre-choice and post-choice information are included in each calibrated profile before preference statements and package choices are generated.",
+  "new_api_calls_attempted": true,
+  "new_api_calls_status": "All 600 preference statements and all 600 choice calls completed using existing authenticated Codex state; no credentials were copied into the project.",
+  "worker_limit": 12,
+  "deliverables": [
+    "synthetic_survey_long_600x24.csv",
+    "synthetic_survey_answers_600.csv",
+    "synthetic_profiles_with_preferences_600.csv",
+    "choices_wide_600x24.csv",
+    "choices_alternatives_600x24.csv",
+    "profiles.csv",
+    "task_design.csv",
+    "preferences.jsonl",
+    "choices.jsonl",
+    "attempts.jsonl",
+    "answer_source_map.csv",
+    "quota_audit_eurostat.csv",
+    "quota_audit_ess11.csv",
+    "POINT0_representativeness_assessment.md",
+    "PLAN_v4.md",
+    "results_summary.md",
+    "quota_audit_eurostat_joint.csv",
+    "joint_demographic_audit_summary.json",
+    "eurostat_raw/demo_pjan_2025.json",
+    "eurostat_raw/migr_pop2ctz_2025.json"
+  ],
+  "joint_demographic_audit": "quota_audit_eurostat_joint.csv",
+  "joint_demographic_audit_summary": "joint_demographic_audit_summary.json",
+  "representativeness_scope": "Jointly calibrated Eurostat age x sex x broad citizenship demographics; separate ESS and human-survey margins. Full profile is not jointly population-representative."
+}
